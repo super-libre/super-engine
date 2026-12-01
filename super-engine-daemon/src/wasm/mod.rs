@@ -25,6 +25,7 @@ pub mod realtime;
 use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use http_body_util::BodyExt;
@@ -376,13 +377,22 @@ impl WasmComponent {
         let out = store.data_mut().http().new_response_outparam(tx)?;
 
         // The guest half: runs the component to completion, writing the body
-        // as it goes.
+        // as it goes. Timed into the log, with the backend's own requests timed
+        // in `host`, so a slow call shows whether the time went to starting the
+        // component, its own work, or the API it called.
+        let started = Instant::now();
         let guest = async {
             let proxy = self.pre.instantiate_async(&mut store).await?;
-            proxy
+            let instantiated = started.elapsed();
+            let handled = proxy
                 .wasi_http_incoming_handler()
                 .call_handle(&mut store, incoming, out)
-                .await
+                .await;
+            log::debug!(
+                "Backend {method} {path}: instantiated in {instantiated:?}, handled in {:?}",
+                started.elapsed().saturating_sub(instantiated)
+            );
+            handled
         };
 
         // The reader half: takes the head as soon as the guest publishes it.

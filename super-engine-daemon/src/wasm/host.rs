@@ -4,6 +4,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::sync::Arc;
+use std::time::Instant;
 
 use http_body_util::BodyExt;
 use wasmtime::component::ResourceTable;
@@ -110,6 +111,18 @@ impl WasiHttpHooks for AllowlistHooks {
         // request opens no connection. The guest reads the refusal from the
         // response future rather than from `outgoing-handler.handle`, which
         // wasmtime no longer lets a hook fail.
+        //
+        // Each step goes to the log with its time: a backend's request to its
+        // API is where a slow cloud take spends time the daemon cannot
+        // otherwise see. The guard's DNS lookup, the wait for the status (which
+        // spans the upload and the API's own work), and the rest of the body.
+        let target = format!(
+            "{} {}{}",
+            request.method(),
+            request.uri().authority().map_or("", |a| a.as_str()),
+            request.uri().path()
+        );
+        let checking = Instant::now();
         let verdict = match request.uri().host() {
             None => Err("outbound request has no host".to_string()),
             Some(host) => {
@@ -126,9 +139,38 @@ impl WasiHttpHooks for AllowlistHooks {
                 )
             }
         };
+        let checked = checking.elapsed();
         Box::new(async move {
-            verdict.map_err(|msg| Error::InternalError(Some(msg)))?;
-            let (response, io) = default_send_request(request, options).await?;
+            if let Err(msg) = verdict {
+                log::debug!("Backend request {target} refused after {checked:?}: {msg}");
+                return Err(Error::InternalError(Some(msg)));
+            }
+            let sending = Instant::now();
+            let (response, io) = match default_send_request(request, options).await {
+                Ok(sent) => sent,
+                Err(e) => {
+                    log::debug!(
+                        "Backend request {target} failed after {:?} (egress check {checked:?}): {e:?}",
+                        sending.elapsed()
+                    );
+                    return Err(e);
+                }
+            };
+            let answered = sending.elapsed();
+            log::debug!(
+                "Backend request {target}: status {} after {answered:?} (egress check {checked:?})",
+                response.status().as_u16()
+            );
+            // The connection closes once the body has been read, so its end
+            // times the rest of the response.
+            let io = async move {
+                let result = io.await;
+                log::debug!(
+                    "Backend request {target}: connection closed {:?} after the status",
+                    sending.elapsed().saturating_sub(answered)
+                );
+                result
+            };
             Ok((
                 response.map(BodyExt::boxed_unsync),
                 Box::new(io) as Box<dyn Future<Output = Result<(), Error>> + Send>,
