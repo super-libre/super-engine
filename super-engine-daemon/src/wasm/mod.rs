@@ -148,6 +148,12 @@ impl WasmComponent {
     ) -> Result<Self> {
         let mut config = Config::new();
         config.wasm_component_model(true);
+        // On macOS, catch a backend's traps with signal handlers rather than
+        // Mach ports. Wasmtime's Mach port thread waits with
+        // `MACH_RCV_INTERRUPT` and aborts the whole process when a signal
+        // interrupts it, and a product's daemon gets signals all the time:
+        // each child process it starts sends a SIGCHLD when it exits.
+        config.macos_use_mach_ports(false);
         let engine = Engine::new(&config)?;
         let component = Component::from_file(&engine, component_path)
             .map_err(|e| anyhow!("loading component {}: {e}", component_path.display()))?;
