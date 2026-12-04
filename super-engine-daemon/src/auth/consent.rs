@@ -467,7 +467,8 @@ fn official_client_names(product: &ProductSpec) -> impl Iterator<Item = &'static
 /// First-party trust check: does `exe_path` denote one of our own
 /// client binaries, installed alongside the daemon binary itself — or, in
 /// a macOS app bundle, in the bundle's helper directory (see
-/// [`bundle_helpers_dir`])?
+/// [`bundle_helpers_dir`]) or in an app nested there (see
+/// [`is_helper_app_executables`])?
 ///
 /// Mirrors the consent-helper security model — co-location
 /// with the daemon binary plus the same ownership/permission
@@ -534,12 +535,39 @@ fn is_official_client_in(product: &ProductSpec, daemon_dir: &Path, exe_path: &Pa
     if !official_client_names(product).any(|n| n == name) {
         return false;
     }
-    let parent = resolved.parent();
-    if parent != Some(daemon_dir.as_path()) && parent != bundle_helpers_dir(&daemon_dir).as_deref()
-    {
+    let Some(parent) = resolved.parent() else {
+        return false;
+    };
+    let helpers = bundle_helpers_dir(&daemon_dir);
+    let trusted_dir = parent == daemon_dir
+        || Some(parent) == helpers.as_deref()
+        || helpers.is_some_and(|helpers| is_helper_app_executables(parent, &helpers));
+    if !trusted_dir {
         return false;
     }
     verify_helper_metadata(&resolved).is_ok()
+}
+
+/// Whether `dir` is the executables directory of an app nested right in
+/// `helpers`: `<helpers>/<name>.app/Contents/MacOS`.
+///
+/// A macOS menu bar helper ships as such an app, so that macOS lists it by
+/// its own name and icon (in System Settings › Menu Bar, for one) rather
+/// than by its executable's file name. It is written by the same install as
+/// the rest of the bundle, so trusting it adds nothing that
+/// [`bundle_helpers_dir`] did not; the name and metadata checks apply
+/// unchanged.
+fn is_helper_app_executables(dir: &Path, helpers: &Path) -> bool {
+    let Some(contents) = dir.parent() else {
+        return false;
+    };
+    let Some(app) = contents.parent() else {
+        return false;
+    };
+    dir.file_name().is_some_and(|name| name == "MacOS")
+        && contents.file_name().is_some_and(|name| name == "Contents")
+        && app.extension().is_some_and(|ext| ext == "app")
+        && app.parent() == Some(helpers)
 }
 
 /// `Contents/Helpers` of the app bundle the daemon runs from, when
@@ -921,6 +949,64 @@ mod tests {
             let (_, other_helpers) = app_bundle(root.path(), "Other.app");
             let cli = write_executable(&other_helpers, "super-test-cli", 0o755);
             assert!(!is_official_client_in(&macos, &cli));
+        }
+
+        /// An app nested in `Contents/Helpers` (`<helper>.app/Contents/MacOS`),
+        /// the way a macOS menu bar helper ships, so macOS names it and shows
+        /// its icon.
+        fn helper_app(helpers: &Path, name: &str) -> PathBuf {
+            let macos = helpers.join(name).join("Contents").join("MacOS");
+            std::fs::create_dir_all(&macos).unwrap();
+            macos
+        }
+
+        #[test]
+        fn official_name_in_an_app_in_the_bundle_helpers_is_trusted() {
+            let root = tempfile::tempdir().unwrap();
+            let (macos, helpers) = app_bundle(root.path(), "Super Test.app");
+            let inner = helper_app(&helpers, "Super Test Menu Bar.app");
+            let app = write_executable(&inner, "super-test-app", 0o755);
+            assert!(is_official_client_in(&macos, &app));
+        }
+
+        #[test]
+        fn unlisted_name_in_an_app_in_the_bundle_helpers_is_rejected() {
+            let root = tempfile::tempdir().unwrap();
+            let (macos, helpers) = app_bundle(root.path(), "Super Test.app");
+            let inner = helper_app(&helpers, "Super Test Menu Bar.app");
+            let other = write_executable(&inner, "super-test-extra", 0o755);
+            assert!(!is_official_client_in(&macos, &other));
+        }
+
+        #[test]
+        fn a_folder_in_the_bundle_helpers_that_is_not_an_app_is_rejected() {
+            let root = tempfile::tempdir().unwrap();
+            let (macos, helpers) = app_bundle(root.path(), "Super Test.app");
+            let inner = helper_app(&helpers, "Super Test Menu Bar");
+            let app = write_executable(&inner, "super-test-app", 0o755);
+            assert!(
+                !is_official_client_in(&macos, &app),
+                "only an app nested right in Contents/Helpers is trusted"
+            );
+        }
+
+        #[test]
+        fn an_app_in_another_bundles_helpers_is_rejected() {
+            let root = tempfile::tempdir().unwrap();
+            let (macos, _) = app_bundle(root.path(), "Super Test.app");
+            let (_, other_helpers) = app_bundle(root.path(), "Other.app");
+            let inner = helper_app(&other_helpers, "Super Test Menu Bar.app");
+            let app = write_executable(&inner, "super-test-app", 0o755);
+            assert!(!is_official_client_in(&macos, &app));
+        }
+
+        #[test]
+        fn world_writable_binary_in_an_app_in_the_bundle_helpers_is_rejected() {
+            let root = tempfile::tempdir().unwrap();
+            let (macos, helpers) = app_bundle(root.path(), "Super Test.app");
+            let inner = helper_app(&helpers, "Super Test Menu Bar.app");
+            let app = write_executable(&inner, "super-test-app", 0o757);
+            assert!(!is_official_client_in(&macos, &app));
         }
 
         #[test]
