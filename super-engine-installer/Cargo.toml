@@ -3,7 +3,7 @@
     version.workspace = true
     authors.workspace = true
     edition.workspace = true
-    description = "Installs and updates a product's release on Linux: the curl bootstrap, in-app updates and the root phase"
+    description = "Installs and updates a product's release on Linux and macOS: the curl bootstrap, in-app updates and the root phase"
     license.workspace = true
     repository.workspace = true
 

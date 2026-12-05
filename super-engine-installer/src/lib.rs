@@ -23,6 +23,7 @@ mod download;
 mod errors;
 mod escalate;
 mod extension;
+mod macos;
 mod post_install;
 mod progress;
 mod resolve;
@@ -39,6 +40,7 @@ use std::path::{Path, PathBuf};
 pub use applet::CosmicApplet;
 use errors::InstallError;
 pub use extension::GnomeExtension;
+pub use macos::MacApp;
 use progress::{Event, Phase, Reporter};
 pub use stage::Components;
 use stage::Desktops;
@@ -78,6 +80,10 @@ pub struct Installer {
     /// with an install of the daemon: their units are stopped first, then
     /// their files removed.
     pub retired: Retired,
+    /// The product's Mac app, which a Mac installs from the release's disk
+    /// image. `None` for a product with no Mac release: a Mac then installs
+    /// nothing.
+    pub macos: Option<MacApp>,
 }
 
 /// Files and units of products an [`Installer`]'s product replaces, by name.
@@ -609,12 +615,27 @@ async fn run(
     cli: &cli::Cli,
     reporter: Reporter,
 ) -> Result<(), InstallError> {
-    let product = installer.product;
     reporter.emit(&Event::Phase {
         phase: Phase::Resolve,
         message: "resolving release",
     });
     let triple = resolve::target_triple()?;
+    if resolve::is_mac(triple) {
+        run_mac(installer, cli, reporter, triple).await
+    } else {
+        run_linux(installer, cli, reporter, triple).await
+    }
+}
+
+/// Install the product's Linux release: its files under `/usr/local`, its
+/// user unit, and the add-ons the desktop takes.
+async fn run_linux(
+    installer: &Installer,
+    cli: &cli::Cli,
+    reporter: Reporter,
+    triple: &str,
+) -> Result<(), InstallError> {
+    let product = installer.product;
     let target = resolve_release(installer, cli, triple).await?;
 
     let path_env = std::env::var("PATH").unwrap_or_default();
@@ -728,6 +749,35 @@ async fn run(
     Ok(())
 }
 
+/// Install the product's Mac release, on a Mac.
+#[cfg(target_os = "macos")]
+async fn run_mac(
+    installer: &Installer,
+    cli: &cli::Cli,
+    reporter: Reporter,
+    triple: &str,
+) -> Result<(), InstallError> {
+    let Some(mac) = &installer.macos else {
+        return Err(InstallError::NoReleaseFound(format!(
+            "{} has no Mac release",
+            installer.product.display_name
+        )));
+    };
+    macos::run(installer, mac, cli, reporter, triple).await
+}
+
+/// Only a Mac's own triple is a Mac's, and that is built on a Mac.
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::unused_async)]
+async fn run_mac(
+    _installer: &Installer,
+    _cli: &cli::Cli,
+    _reporter: Reporter,
+    triple: &str,
+) -> Result<(), InstallError> {
+    Err(InstallError::UnsupportedArch(triple.to_string()))
+}
+
 /// Run the installer: a product's whole `main`.
 ///
 /// # Panics
@@ -792,6 +842,7 @@ mod tests {
         cosmic_applet: Some(TEST_APPLET),
         gnome_extension: Some(TEST_EXTENSION),
         retired: Retired::NONE,
+        macos: None,
     };
 
     /// A product that replaced two others, each with an app of its own, and
@@ -811,6 +862,7 @@ mod tests {
             apps: &["super-old-app"],
             applets: &["super-a-cosmic-applet"],
         },
+        macos: None,
     };
 
     /// A product with neither add-on.
