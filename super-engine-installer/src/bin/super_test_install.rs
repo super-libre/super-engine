@@ -22,6 +22,7 @@ static INSTALLER: Installer = Installer {
         name: "super-test-gnome-shell-extension",
     }),
     retired: Retired::NONE,
+    macos: None,
 };
 
 fn main() -> std::process::ExitCode {

@@ -7,43 +7,56 @@ use super_engine_spec::version::{parse_version, update_available};
 
 use crate::errors::InstallError;
 
-/// Map a `std::env::consts::ARCH`-shaped string to a Rust target triple.
-/// Only the architectures the products ship prebuilt Linux binaries for are
-/// supported. Pure — split out from [`target_triple`] so the whole mapping,
-/// unsupported branch included, is testable across architectures without
-/// depending on the arch of the host actually running the test.
+/// Map `std::env::consts::OS` and `ARCH`-shaped strings to a Rust target
+/// triple. Only the platforms the products ship prebuilt releases for are
+/// supported: Linux on x86-64 and ARM, and Macs with Apple silicon. Pure —
+/// split out from [`target_triple`] so the whole mapping, unsupported
+/// branches included, is testable without depending on the host actually
+/// running the test.
 ///
 /// # Errors
-/// [`InstallError::UnsupportedArch`] on anything else (e.g. `mips`).
-fn target_triple_for(arch: &str) -> Result<&'static str, InstallError> {
-    match arch {
-        "x86_64" => Ok("x86_64-unknown-linux-gnu"),
-        "aarch64" => Ok("aarch64-unknown-linux-gnu"),
-        other => Err(InstallError::UnsupportedArch(other.to_string())),
+/// [`InstallError::UnsupportedArch`] on anything else (e.g. `mips`, or an
+/// Intel Mac), naming the OS too when it isn't Linux.
+fn target_triple_for(os: &str, arch: &str) -> Result<&'static str, InstallError> {
+    match (os, arch) {
+        ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
+        ("linux", "aarch64") => Ok("aarch64-unknown-linux-gnu"),
+        ("linux", other) => Err(InstallError::UnsupportedArch(other.to_string())),
+        (os, arch) => {
+            if os == "macos" && arch == "aarch64" {
+                Ok("aarch64-apple-darwin")
+            } else {
+                Err(InstallError::UnsupportedArch(format!("{os} {arch}")))
+            }
+        }
     }
 }
 
-/// Map the running host's CPU architecture to a Rust target triple. Only the
-/// architectures the products ship prebuilt Linux binaries for are supported.
+/// Map the running host's OS and CPU architecture to a Rust target triple.
 ///
 /// # Errors
-/// [`InstallError::UnsupportedArch`] on anything else (e.g. `mips`).
+/// [`InstallError::UnsupportedArch`] on a platform with no prebuilt release.
 pub fn target_triple() -> Result<&'static str, InstallError> {
-    target_triple_for(std::env::consts::ARCH)
+    target_triple_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
-/// The release tarball's asset name for product `slug` and `triple` at
-/// `tag`, `<slug>-<triple>[-beta].tar.gz`: the `-beta` suffix is present
-/// exactly when `tag` parses as semver with a non-empty prerelease component
-/// (e.g. `v0.2.3-beta.1`).
+/// Whether `triple` is a Mac's, whose release is a disk image holding the
+/// app rather than a tarball of files.
+#[must_use]
+pub fn is_mac(triple: &str) -> bool {
+    triple.ends_with("-apple-darwin")
+}
+
+/// The release's asset name for product `slug` and `triple` at `tag`,
+/// `<slug>-<triple>[-beta].tar.gz`, or `.dmg` for a Mac ([`is_mac`]): the
+/// `-beta` suffix is present exactly when `tag` parses as semver with a
+/// non-empty prerelease component (e.g. `v0.2.3-beta.1`).
 #[must_use]
 pub fn tarball_name(slug: &str, triple: &str, tag: &str) -> String {
     let is_beta = parse_version(tag).is_some_and(|v| !v.pre.is_empty());
-    if is_beta {
-        format!("{slug}-{triple}-beta.tar.gz")
-    } else {
-        format!("{slug}-{triple}.tar.gz")
-    }
+    let channel = if is_beta { "-beta" } else { "" };
+    let extension = if is_mac(triple) { "dmg" } else { "tar.gz" };
+    format!("{slug}-{triple}{channel}.{extension}")
 }
 
 /// A release resolved to a concrete, installable tarball + checksums asset
@@ -482,24 +495,54 @@ mod tests {
         // test binary happens to be compiled for) — so every branch,
         // including the unsupported one, is actually reachable in one test.
         assert_eq!(
-            target_triple_for("x86_64").unwrap(),
+            target_triple_for("linux", "x86_64").unwrap(),
             "x86_64-unknown-linux-gnu"
         );
         assert_eq!(
-            target_triple_for("aarch64").unwrap(),
+            target_triple_for("linux", "aarch64").unwrap(),
             "aarch64-unknown-linux-gnu"
         );
         // "arm64" is uname's/Apple's spelling, not Rust's — worth pinning
         // that this mapping does NOT alias it to aarch64 the way
         // `install.sh`'s shell-side `detect_triple` deliberately does.
         assert!(matches!(
-            target_triple_for("arm64"),
+            target_triple_for("linux", "arm64"),
             Err(crate::errors::InstallError::UnsupportedArch(a)) if a == "arm64"
         ));
         assert!(matches!(
-            target_triple_for("mips"),
+            target_triple_for("linux", "mips"),
             Err(crate::errors::InstallError::UnsupportedArch(a)) if a == "mips"
         ));
+    }
+
+    /// The Mac release is for Apple silicon only.
+    #[test]
+    fn a_mac_installs_the_apple_silicon_release_only() {
+        assert_eq!(
+            target_triple_for("macos", "aarch64").unwrap(),
+            "aarch64-apple-darwin"
+        );
+        assert!(matches!(
+            target_triple_for("macos", "x86_64"),
+            Err(crate::errors::InstallError::UnsupportedArch(a)) if a == "macos x86_64"
+        ));
+        assert!(matches!(
+            target_triple_for("freebsd", "x86_64"),
+            Err(crate::errors::InstallError::UnsupportedArch(a)) if a == "freebsd x86_64"
+        ));
+    }
+
+    /// A Mac release is a disk image, not a tarball.
+    #[test]
+    fn a_mac_release_is_a_disk_image() {
+        assert_eq!(
+            tarball_name(TEST.slug, "aarch64-apple-darwin", "v0.3.0-beta.9"),
+            "super-test-aarch64-apple-darwin-beta.dmg"
+        );
+        assert_eq!(
+            tarball_name(TEST.slug, "aarch64-apple-darwin", "v0.3.0"),
+            "super-test-aarch64-apple-darwin.dmg"
+        );
     }
 
     #[test]
