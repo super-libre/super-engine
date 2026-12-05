@@ -5,6 +5,11 @@
 //! `accept_base_url` — loopback `http://` is allowed for exactly this),
 //! with `--dry-run` so nothing is installed and no escalation happens.
 //! Safe to run locally: no root, no keyring, no real network.
+//!
+//! Linux only: it installs a Linux release, a tarball. A Mac installs a disk
+//! image holding an app signed by the product's team, which a test can't
+//! make; `macos`'s unit tests cover what the Mac's install decides.
+#![cfg(target_os = "linux")]
 
 use std::io::Write;
 
