@@ -215,7 +215,41 @@ latest_stable_tag() {
 
 newest_prerelease_tag() {
     gh_api "https://api.github.com/repos/$GITHUB_REPO/releases" \
-        | jq -r '[.[] | select(.prerelease==true)][0].tag_name // empty'
+        | jq -r '.[] | select(.prerelease == true and .draft != true) | .tag_name' \
+        | highest_tag
+}
+
+# Reads tags on stdin, one per line, and echoes the highest by semver: the
+# numbers compared as numbers, a release above its own prereleases
+# (v0.3.0 > v0.3.0-beta.9), and prerelease identifiers compared one by one,
+# numbers as numbers (beta.10 > beta.9). A tag that isn't a version is left
+# out. Written here rather than taken from install.sh, so the bootstrap pass
+# does not check install.sh against itself.
+highest_tag() {
+    awk '
+        {
+            tag = $0
+            v = tag
+            sub(/^v/, "", v)
+            pre = ""
+            dash = index(v, "-")
+            if (dash > 0) {
+                pre = substr(v, dash + 1)
+                v = substr(v, 1, dash - 1)
+            }
+            if (split(v, core, ".") != 3) next
+            for (i = 1; i <= 3; i++) if (core[i] !~ /^[0-9]+$/) next
+            # A release sorts above its prereleases: 1 after the core, not 0.
+            key = sprintf("%010d.%010d.%010d.%d", core[1], core[2], core[3], pre == "" ? 1 : 0)
+            n = split(pre, ids, ".")
+            for (i = 1; i <= n; i++) {
+                # Numeric identifiers sort below alphanumeric ones.
+                if (ids[i] ~ /^[0-9]+$/) key = key sprintf(".0%010d", ids[i])
+                else key = key ".1" ids[i]
+            }
+            print key "\t" tag
+        }
+    ' | LC_ALL=C sort | tail -n 1 | cut -f2
 }
 
 # `is_accepted <tag> <space-separated accepted tags>`
@@ -421,16 +455,11 @@ run_uninstall() {
     fi
 }
 
-# install.sh resolves the newest *prerelease* for `--beta` and pins it with
-# `--version=`, so the bootstrap pass expects exactly that tag.
+# install.sh resolves the channel's release and pins it with `--version=`,
+# so the bootstrap pass expects exactly $EXPECTED_TAG.
 bootstrap_pass() {
-    local log="$WORK_DIR/bootstrap.log" accepted status
+    local log="$WORK_DIR/bootstrap.log" accepted="$EXPECTED_TAG" status
     echo "== bootstrap pass: install.sh --$CHANNEL =="
-    if [ "$CHANNEL" = "beta" ]; then
-        accepted="$BETA_TAG"
-    else
-        accepted="$STABLE_TAG"
-    fi
     run_under_pty \
         "bash '$REPO_ROOT/install.sh' --$CHANNEL --non-interactive --json-progress --components=all" \
         "$log"
@@ -442,13 +471,11 @@ bootstrap_pass() {
 }
 
 # The installer's own `--beta` means "prereleases are *also* eligible", and
-# resolve::pick_release then takes the highest semver of the two — so a
-# stable release that supersedes the newest beta is the correct answer here
-# (the beta-to-stable update path). Which of the two wins is pinned by
-# resolve.rs's own unit tests; this pass accepts either and checks that
-# whichever one it picked is what actually ended up on disk.
+# resolve::pick_release then takes the highest semver of the two, as
+# install.sh does. So this pass expects $EXPECTED_TAG as well, and checks
+# that it is what actually ended up on disk.
 local_pass() {
-    local log="$WORK_DIR/local.log" accepted flags="" status
+    local log="$WORK_DIR/local.log" accepted="$EXPECTED_TAG" flags="" status
     echo "== local pass: the installer built from this tree =="
     if [ -z "$INSTALLER_BIN" ]; then
         skip "local pass: set $INSTALLER_VAR to a built $SLUG-install to run it"
@@ -460,10 +487,7 @@ local_pass() {
         return
     fi
     if [ "$CHANNEL" = "beta" ]; then
-        accepted="$BETA_TAG $STABLE_TAG"
         flags="--beta"
-    else
-        accepted="$STABLE_TAG"
     fi
     run_under_pty \
         "'$INSTALLER_BIN' $flags --non-interactive --json-progress --components=all" \
@@ -500,16 +524,26 @@ if [ -z "$STABLE_TAG" ]; then
     err "Could not resolve a stable release for $GITHUB_REPO"
     exit 2
 fi
+# The release both passes expect. The stable channel installs the latest
+# stable release. The beta channel installs the highest by semver of it and
+# the newest prerelease: a stable v0.3.0 outranks v0.3.0-beta.9, and
+# v0.3.1-beta.1 outranks v0.3.0.
 BETA_TAG=""
+EXPECTED_TAG="$STABLE_TAG"
 if [ "$CHANNEL" = "beta" ]; then
     BETA_TAG=$(newest_prerelease_tag)
     if [ -z "$BETA_TAG" ]; then
         err "Could not resolve a beta release for $GITHUB_REPO"
         exit 2
     fi
+    EXPECTED_TAG=$(printf '%s\n' "$STABLE_TAG" "$BETA_TAG" | highest_tag)
+    if [ -z "$EXPECTED_TAG" ]; then
+        err "Neither $STABLE_TAG nor $BETA_TAG is a version"
+        exit 2
+    fi
 fi
 
-info "channel=$CHANNEL latest stable=$STABLE_TAG${BETA_TAG:+ newest prerelease=$BETA_TAG}"
+info "channel=$CHANNEL latest stable=$STABLE_TAG${BETA_TAG:+ newest prerelease=$BETA_TAG} expected=$EXPECTED_TAG"
 if [ -n "$INSTALLER_BIN" ]; then
     info "local installer=$INSTALLER_BIN"
 fi

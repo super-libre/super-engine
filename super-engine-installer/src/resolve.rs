@@ -214,6 +214,27 @@ mod tests {
         );
     }
 
+    /// On the beta channel a stable release outranks its own betas, and a
+    /// beta of the next version outranks the stable. A product's install.sh
+    /// picks the same way for `--beta`.
+    #[test]
+    fn unpinned_beta_takes_a_stable_over_its_own_betas() {
+        let rels = vec![
+            rel("v0.3.0", ReleaseKind::Published),
+            rel("v0.3.0-beta.10", ReleaseKind::Prerelease),
+            rel("v0.3.0-beta.9", ReleaseKind::Prerelease),
+        ];
+        assert_eq!(pick_release(&rels, None, true).unwrap().tag, "v0.3.0");
+        let rels = vec![
+            rel("v0.3.1-beta.1", ReleaseKind::Prerelease),
+            rel("v0.3.0", ReleaseKind::Published),
+        ];
+        assert_eq!(
+            pick_release(&rels, None, true).unwrap().tag,
+            "v0.3.1-beta.1"
+        );
+    }
+
     #[test]
     fn tarball_name_follows_channel_of_the_tag() {
         assert_eq!(
