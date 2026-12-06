@@ -83,8 +83,32 @@
     utoipa.workspace = true
     # The id each `/events` subscription is acknowledged with.
     uuid = { version = "1", features = ["v4"] }
-    wasmtime = { version = "48.0.8", features = ["async"], optional = true }
-    wasmtime-wasi = { version = "48.0.8", optional = true }
+    # Only what a backend's component needs: compiled with Cranelift when it
+    # loads, then linked and run asynchronously. Wasmtime's default features
+    # add GC, threads, profiling, a compilation cache, the text format and
+    # more. No backend uses them, and they made each daemon about 5 MB larger.
+    # `anyhow` turns a Wasmtime error into an `anyhow::Error`.
+    wasmtime = {
+        version = "48.0.8",
+        default-features = false,
+        features = [
+            "anyhow",
+            "async",
+            "component-model",
+            "cranelift",
+            "parallel-compilation",
+            "runtime",
+            "std",
+        ],
+        optional = true
+    }
+    # WASI 0.2 only. No backend is a WASI 0.1 module.
+    wasmtime-wasi = {
+        version = "48.0.8",
+        default-features = false,
+        features = ["p2"],
+        optional = true
+    }
     wasmtime-wasi-http = { version = "48.0.8", optional = true }
 
 [features]
