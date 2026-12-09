@@ -183,7 +183,10 @@ async fn acquire_token(socket: &Path, config: &WidgetSubscriptionConfig) -> Toke
             | http_client::HttpError::InvalidSession { .. }
             | http_client::HttpError::ScopeDenied),
         ) => TokenOutcome::Reauth(e.to_string()),
-        Err(e @ http_client::HttpError::Other(_)) => TokenOutcome::Disconnected(e.to_string()),
+        // A daemon that answers with an error is not a revoked session either.
+        Err(e @ (http_client::HttpError::Daemon { .. } | http_client::HttpError::Other(_))) => {
+            TokenOutcome::Disconnected(e.to_string())
+        }
     }
 }
 
