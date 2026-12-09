@@ -190,7 +190,7 @@ fn names_code(body: &[u8], code: &str) -> bool {
         .any(|key| parsed.get(key).and_then(serde_json::Value::as_str) == Some(code))
 }
 
-/// Build an [`HttpError`] from a non-success, non-401 response body.
+/// Build an [`HttpError::Daemon`] from a non-success, non-401 response body.
 ///
 /// The daemon answers failures with one of several `{"status":"error", …}`
 /// envelopes, all of which name the failure in `error_code` (the stable
@@ -198,6 +198,11 @@ fn names_code(body: &[u8], code: &str) -> bool {
 /// the same value) and/or `message` (human text). None of them share a shape
 /// with any endpoint's success type, so a non-2xx body must be turned into an
 /// error rather than deserialized.
+///
+/// The status, the code and the message are kept apart, as they came, so a
+/// caller decides by the code or the status instead of reading them back out
+/// of the error's text. A body that is not JSON, or names neither, keeps only
+/// the status.
 ///
 /// Prefer [`error_for_status`] — it adds the `401` case. This is separate only
 /// so the daemon's envelope-contract test can assert on the operational
@@ -212,20 +217,11 @@ pub fn daemon_error(status: hyper::StatusCode, body: &[u8]) -> HttpError {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
-    let code = field("error_code").or_else(|| field("error"));
-    let detail = match (code, field("message")) {
-        // Envelopes that carry no human text set `message` to the code itself;
-        // don't say it twice.
-        (Some(code), Some(message)) if code == message => Some(code),
-        (Some(code), Some(message)) => Some(format!("{code}: {message}")),
-        (Some(text), None) | (None, Some(text)) => Some(text),
-        (None, None) => None,
-    };
-    let status = status.as_u16();
-    HttpError::Other(detail.map_or_else(
-        || format!("daemon returned HTTP {status}"),
-        |detail| format!("{detail} (HTTP {status})"),
-    ))
+    HttpError::Daemon {
+        status: status.as_u16(),
+        code: field("error_code").or_else(|| field("error")),
+        message: field("message"),
+    }
 }
 
 /// Map non-success statuses on the `/events` subscribe call to the
@@ -374,8 +370,8 @@ pub(crate) async fn send_request_with_timeout<T: DeserializeOwned>(
 /// progress via the `download_progress` SSE topic instead.
 ///
 /// # Errors
-/// Returns [`HttpError::InvalidSession`] on `401`; [`HttpError::Other`] on
-/// connection, HTTP, body encoding, or parse failure.
+/// Returns [`HttpError::InvalidSession`] on `401`; [`HttpError::Daemon`] on
+/// another non-2xx; [`HttpError::Other`] on connection, HTTP, body encoding, or parse failure.
 pub async fn post_json_no_timeout<T: DeserializeOwned>(
     socket_path: std::path::PathBuf,
     token: &str,
@@ -389,8 +385,8 @@ pub async fn post_json_no_timeout<T: DeserializeOwned>(
 /// `GET <path>` deserialized into `T`.
 ///
 /// # Errors
-/// Returns [`HttpError::InvalidSession`] on `401`; [`HttpError::Other`] on
-/// connection, HTTP, or parse failure.
+/// Returns [`HttpError::InvalidSession`] on `401`; [`HttpError::Daemon`] on
+/// another non-2xx; [`HttpError::Other`] on connection, HTTP, or parse failure.
 pub async fn get_json<T: DeserializeOwned>(
     socket_path: std::path::PathBuf,
     token: &str,
@@ -403,8 +399,8 @@ pub async fn get_json<T: DeserializeOwned>(
 /// `POST <path>` with a JSON body, deserialized into `T`.
 ///
 /// # Errors
-/// Returns [`HttpError::InvalidSession`] on `401`; [`HttpError::Other`] on
-/// connection, HTTP, body encoding, or parse failure.
+/// Returns [`HttpError::InvalidSession`] on `401`; [`HttpError::Daemon`] on
+/// another non-2xx; [`HttpError::Other`] on connection, HTTP, body encoding, or parse failure.
 pub async fn post_json<T: DeserializeOwned>(
     socket_path: std::path::PathBuf,
     token: &str,
@@ -422,8 +418,8 @@ pub async fn post_json<T: DeserializeOwned>(
 /// nothing.
 ///
 /// # Errors
-/// Returns [`HttpError::InvalidSession`] on `401`; [`HttpError::Other`] on
-/// connection, HTTP, or parse failure.
+/// Returns [`HttpError::InvalidSession`] on `401`; [`HttpError::Daemon`] on
+/// another non-2xx; [`HttpError::Other`] on connection, HTTP, or parse failure.
 pub async fn post_bytes<T: DeserializeOwned>(
     socket_path: std::path::PathBuf,
     token: &str,
@@ -438,8 +434,8 @@ pub async fn post_bytes<T: DeserializeOwned>(
 /// `PATCH <path>` with a JSON body, deserialized into `T`.
 ///
 /// # Errors
-/// Returns [`HttpError::InvalidSession`] on `401`; [`HttpError::Other`] on
-/// connection, HTTP, body encoding, or parse failure.
+/// Returns [`HttpError::InvalidSession`] on `401`; [`HttpError::Daemon`] on
+/// another non-2xx; [`HttpError::Other`] on connection, HTTP, body encoding, or parse failure.
 pub async fn patch_json<T: DeserializeOwned>(
     socket_path: std::path::PathBuf,
     token: &str,
@@ -474,8 +470,9 @@ pub struct SseEvent {
 /// body a caller built for it.
 ///
 /// # Errors
-/// Returns [`HttpError::InvalidSession`] on `401`; [`HttpError::Other`] on
-/// connection, HTTP, or body encoding failure, or any other non-2xx.
+/// Returns [`HttpError::InvalidSession`] on `401`; [`HttpError::Daemon`] on
+/// any other non-2xx; [`HttpError::Other`] on connection, HTTP, or body
+/// encoding failure.
 pub async fn post_json_events(
     socket_path: std::path::PathBuf,
     token: &str,
@@ -507,8 +504,8 @@ pub async fn post_json_events(
 /// `DELETE <path>` deserialized into `T`.
 ///
 /// # Errors
-/// Returns [`HttpError::InvalidSession`] on `401`; [`HttpError::Other`] on
-/// connection, HTTP, or parse failure.
+/// Returns [`HttpError::InvalidSession`] on `401`; [`HttpError::Daemon`] on
+/// another non-2xx; [`HttpError::Other`] on connection, HTTP, or parse failure.
 pub async fn delete_json<T: DeserializeOwned>(
     socket_path: std::path::PathBuf,
     token: &str,
@@ -550,7 +547,7 @@ mod tests {
         ] {
             let e = error_for_status(StatusCode::FORBIDDEN, body);
             assert!(!e.is_scope_denied(), "{e} should stay operational");
-            assert!(matches!(e, HttpError::Other(_)));
+            assert!(matches!(e, HttpError::Daemon { status: 403, .. }));
         }
     }
 
@@ -697,6 +694,97 @@ mod tests {
             e.to_string(),
             "model_not_loaded: Model not loaded (HTTP 400)"
         );
+    }
+
+    /// The daemon's code and the status are kept as data, so a caller tells
+    /// one failure from another without reading the text.
+    #[test]
+    fn the_code_and_the_status_are_kept_apart() {
+        let e = error_for_status(
+            StatusCode::CONFLICT,
+            br#"{"status":"error","error_code":"recording_in_progress","message":"Another recording is in progress"}"#,
+        );
+        assert!(
+            matches!(
+                &e,
+                HttpError::Daemon { status: 409, code: Some(code), message: Some(message) }
+                    if code == "recording_in_progress"
+                        && message == "Another recording is in progress"
+            ),
+            "{e:?}"
+        );
+        assert_eq!(e.status(), Some(409));
+        assert_eq!(e.code(), Some("recording_in_progress"));
+        assert_eq!(
+            e.to_string(),
+            "recording_in_progress: Another recording is in progress (HTTP 409)"
+        );
+    }
+
+    /// The registry envelope's legacy `error` is the code when `error_code`
+    /// is missing.
+    #[test]
+    fn the_legacy_error_key_is_the_code() {
+        let e = daemon_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            br#"{"status":"error","error":"registry_unavailable"}"#,
+        );
+        assert_eq!(e.code(), Some("registry_unavailable"));
+        assert_eq!(e.to_string(), "registry_unavailable (HTTP 503)");
+    }
+
+    /// A message is never taken for a code: a body with no code has none,
+    /// and still says its message and status.
+    #[test]
+    fn a_body_without_a_code_has_none() {
+        let e = daemon_error(
+            StatusCode::BAD_REQUEST,
+            br#"{"status":"error","message":"Model not loaded"}"#,
+        );
+        assert_eq!(e.code(), None);
+        assert_eq!(e.status(), Some(400));
+        assert_eq!(e.to_string(), "Model not loaded (HTTP 400)");
+    }
+
+    /// A body that is not JSON keeps the status and nothing else.
+    #[test]
+    fn a_body_that_is_not_json_keeps_only_the_status() {
+        for body in [b"".as_slice(), b"<html>nope</html>", br#"{"error_code":"#] {
+            let e = daemon_error(StatusCode::BAD_GATEWAY, body);
+            assert!(
+                matches!(
+                    e,
+                    HttpError::Daemon {
+                        status: 502,
+                        code: None,
+                        message: None
+                    }
+                ),
+                "{e:?}"
+            );
+            assert_eq!(e.status(), Some(502));
+            assert_eq!(e.code(), None);
+        }
+    }
+
+    /// Only an answered daemon error has a status or a code: the refusals
+    /// keep their own variants, and nothing reads them out of text.
+    #[test]
+    fn other_errors_have_no_status_or_code() {
+        for e in [
+            error_for_status(
+                StatusCode::UNAUTHORIZED,
+                br#"{"status":"error","error_code":"invalid_session","data":{"reason":"expired"}}"#,
+            ),
+            error_for_status(
+                StatusCode::FORBIDDEN,
+                br#"{"status":"error","error_code":"scope_denied","message":"scope_denied"}"#,
+            ),
+            HttpError::Other("recording_in_progress: busy (HTTP 409)".to_string()),
+        ] {
+            assert_eq!(e.status(), None, "{e:?}");
+            assert_eq!(e.code(), None, "{e:?}");
+        }
     }
 
     /// A body that isn't the expected envelope at all (empty, HTML from a

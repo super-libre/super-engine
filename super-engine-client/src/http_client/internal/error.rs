@@ -40,9 +40,30 @@ pub enum HttpError {
     /// users still hold a token from the version before. Callers should drop
     /// the cached token and re-obtain with the scopes they need.
     ScopeDenied,
-    /// Anything else: daemon unreachable, malformed body, transport
-    /// error, daemon-returned `{"status":"error",…}` body without a
-    /// recognized identifier, etc.
+    /// The daemon answered with an error status that none of the variants
+    /// above covers: an operational failure, such as `409`
+    /// `recording_in_progress`. Built by
+    /// [`daemon_error`](super::transport::daemon_error) from the daemon's
+    /// `{"status":"error", …}` envelope, with its parts kept apart so a
+    /// caller decides by [`Self::code`] or [`Self::status`] instead of
+    /// reading them back out of the text.
+    ///
+    /// Its [`Display`](std::fmt::Display) is the text such an error always
+    /// had: `code: message (HTTP nnn)`.
+    Daemon {
+        /// The HTTP status the daemon answered with.
+        status: u16,
+        /// The daemon's stable error code: the body's `error_code`, or the
+        /// registry envelope's legacy `error`. `None` when the body named
+        /// neither, or was not JSON.
+        code: Option<String>,
+        /// The body's `message`, when it had one. It may be a backend's
+        /// words, so it is for logs and for [`Self::user_message`], never for
+        /// deciding anything.
+        message: Option<String>,
+    },
+    /// Anything else: daemon unreachable, transport error, a success body
+    /// that does not parse, etc.
     Other(String),
 }
 
@@ -73,7 +94,29 @@ impl HttpError {
             Self::InvalidSession { reason } | Self::AuthDenied { reason } => {
                 Some(RefusalReason::from_code(reason))
             }
-            Self::ScopeDenied | Self::Other(_) => None,
+            Self::ScopeDenied | Self::Daemon { .. } | Self::Other(_) => None,
+        }
+    }
+
+    /// The HTTP status of a [`Self::Daemon`] error. `None` for every other
+    /// variant: the refusals are told apart by their variant, and the rest
+    /// never got an answer from the daemon.
+    #[must_use]
+    pub const fn status(&self) -> Option<u16> {
+        match self {
+            Self::Daemon { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    /// The daemon's error code of a [`Self::Daemon`] error, such as
+    /// `recording_in_progress`, when its answer named one. `None` for every
+    /// other variant.
+    #[must_use]
+    pub fn code(&self) -> Option<&str> {
+        match self {
+            Self::Daemon { code, .. } => code.as_deref(),
+            _ => None,
         }
     }
 
@@ -104,6 +147,7 @@ impl HttpError {
                 "{} did not grant this app permission for that.",
                 product.display_name
             ),
+            Self::Daemon { .. } => strip_log_decoration(&self.to_string()),
             Self::Other(s) => strip_log_decoration(s),
         }
     }
@@ -176,6 +220,32 @@ mod user_message_tests {
         );
     }
 
+    /// A daemon error typed as such reads the same to a person as its text
+    /// did.
+    #[test]
+    fn a_daemon_error_says_only_its_message() {
+        let e = HttpError::Daemon {
+            status: 404,
+            code: Some("not_found".to_string()),
+            message: Some("no published release at `github.com/o/b`".to_string()),
+        };
+        assert_eq!(
+            e.to_string(),
+            "not_found: no published release at `github.com/o/b` (HTTP 404)"
+        );
+        assert_eq!(
+            e.user_message(&TEST),
+            "no published release at `github.com/o/b`"
+        );
+
+        let bare = HttpError::Daemon {
+            status: 503,
+            code: Some("registry_unavailable".to_string()),
+            message: None,
+        };
+        assert_eq!(bare.user_message(&TEST), "registry_unavailable");
+    }
+
     /// The log form keeps both, because that is what made the bug reportable.
     #[test]
     fn display_is_left_alone() {
@@ -216,6 +286,20 @@ impl std::fmt::Display for HttpError {
             // The wording the untyped path produced, kept so UI toasts and
             // the strings tests match on do not move with the typing.
             Self::ScopeDenied => f.write_str("scope_denied (HTTP 403)"),
+            Self::Daemon {
+                status,
+                code,
+                message,
+            } => match (code, message) {
+                // Envelopes that carry no human text set `message` to the code
+                // itself; don't say it twice.
+                (Some(code), Some(message)) if code == message => {
+                    write!(f, "{code} (HTTP {status})")
+                }
+                (Some(code), Some(message)) => write!(f, "{code}: {message} (HTTP {status})"),
+                (Some(text), None) | (None, Some(text)) => write!(f, "{text} (HTTP {status})"),
+                (None, None) => write!(f, "daemon returned HTTP {status}"),
+            },
             Self::Other(s) => f.write_str(s),
         }
     }
