@@ -16,6 +16,7 @@ mod internal;
 mod v1;
 
 pub use internal::error::{HttpError, HttpResult};
+pub use internal::refusal::RefusalReason;
 
 pub use v1::auth::request::{AuthOk, auth_request};
 pub use v1::auth::status::{AuthStatusInfo, auth_status};

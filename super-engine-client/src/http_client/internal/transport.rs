@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::error::{HttpError, HttpResult};
+use super::refusal::RefusalReason;
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::Bytes;
 use hyper::{Method, Request};
@@ -116,15 +117,19 @@ pub(crate) fn build_delete(
         .map_err(|e| format!("Failed to build request: {e}"))
 }
 
-/// Extract the `data.reason` field from an error body, falling back to
-/// `fallback` when the body is malformed or carries no reason.
+/// The `data.reason` of an error body as one of the daemon's own codes
+/// ([`RefusalReason`]), `other` for a reason this client does not know, and
+/// `fallback` when the body is malformed or names no reason.
+///
+/// The reason's text is never kept as it came: a refusal reaches the user
+/// only as words a client picks by its code.
 pub(crate) fn parse_reason(body: &[u8], fallback: &str) -> String {
     let parsed: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
     parsed
         .get("data")
         .and_then(|d| d.get("reason"))
         .and_then(|r| r.as_str())
-        .unwrap_or(fallback)
+        .map_or(fallback, |reason| RefusalReason::from_code(reason).code())
         .to_string()
 }
 
@@ -143,8 +148,10 @@ pub(crate) fn parse_invalid_session_reason(body: &[u8]) -> String {
 /// found missing (a rate-limited uninstall surfaced as ``missing field
 /// `uninstalled` at line 1 column 43``).
 ///
-/// `401` keeps its own variant because callers re-authenticate on it; every
-/// other status is an operational failure described by [`daemon_error`].
+/// `401` keeps its own variant because callers re-authenticate on it, and a
+/// 403 the daemon names `auth_denied` is [`HttpError::AuthDenied`] with its
+/// reason, so a caller can say why it was refused; every other status is an
+/// operational failure described by [`daemon_error`].
 ///
 /// Note `/auth/request` deliberately does *not* use this: a 4xx there means the
 /// user declined consent, which is [`HttpError::AuthDenied`], not a daemon
@@ -160,18 +167,27 @@ pub fn error_for_status(status: hyper::StatusCode, body: &[u8]) -> HttpError {
     // — the registry's, or anything a future route adds — stays an
     // operational failure, because re-authenticating would not fix it and the
     // consent popup it would raise is worse than the error it replaces.
-    if status == hyper::StatusCode::FORBIDDEN && names_scope_denied(body) {
+    if status == hyper::StatusCode::FORBIDDEN && names_code(body, "scope_denied") {
         return HttpError::ScopeDenied;
+    }
+    // The daemon's own refusal, such as a route for the product's own clients
+    // only (`not_official_client`). Typed so the caller can say why; it stays
+    // apart from `InvalidSession` and `ScopeDenied`, so nothing re-asks for a
+    // token on it.
+    if status == hyper::StatusCode::FORBIDDEN && names_code(body, "auth_denied") {
+        return HttpError::AuthDenied {
+            reason: parse_reason(body, "auth_denied"),
+        };
     }
     daemon_error(status, body)
 }
 
-/// Whether a 403 body is the daemon's `scope_denied` envelope.
-fn names_scope_denied(body: &[u8]) -> bool {
+/// Whether an error body is the daemon's envelope for `code`.
+fn names_code(body: &[u8], code: &str) -> bool {
     let parsed: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
     ["error_code", "error", "message"]
         .iter()
-        .any(|key| parsed.get(key).and_then(serde_json::Value::as_str) == Some("scope_denied"))
+        .any(|key| parsed.get(key).and_then(serde_json::Value::as_str) == Some(code))
 }
 
 /// Build an [`HttpError`] from a non-success, non-401 response body.
@@ -505,7 +521,7 @@ pub async fn delete_json<T: DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::{daemon_error, error_for_status};
-    use crate::http_client::HttpError;
+    use crate::http_client::{HttpError, RefusalReason};
     use hyper::StatusCode;
 
     /// A `scope_denied` 403 is typed, because it is the one 403 a caller can
@@ -535,6 +551,82 @@ mod tests {
             let e = error_for_status(StatusCode::FORBIDDEN, body);
             assert!(!e.is_scope_denied(), "{e} should stay operational");
             assert!(matches!(e, HttpError::Other(_)));
+        }
+    }
+
+    /// A route for the product's own clients refuses any other caller with a
+    /// 403 `auth_denied`. Its reason is kept, typed, so the caller can say
+    /// why: an app rebuilt while it runs is refused here, and "auth_denied
+    /// (HTTP 403)" told its user nothing.
+    #[test]
+    fn a_refusal_keeps_the_daemon_s_reason() {
+        let body = br#"{"status":"error","error_code":"auth_denied","message":"auth_denied","data":{"reason":"not_official_client"}}"#;
+        let e = error_for_status(StatusCode::FORBIDDEN, body);
+        assert!(
+            matches!(&e, HttpError::AuthDenied { reason } if reason == "not_official_client"),
+            "{e:?}"
+        );
+        assert_eq!(e.refusal(), Some(RefusalReason::NotOfficialClient));
+        assert_eq!(e.to_string(), "auth_denied (not_official_client)");
+        // Nothing re-asks for a token on it: a new one would be refused too.
+        assert!(!e.is_invalid_session());
+        assert!(!e.is_scope_denied());
+    }
+
+    /// A reason the client doesn't know is `other`: none of the answer's text
+    /// is carried on, whatever it says.
+    #[test]
+    fn an_unknown_reason_carries_no_text() {
+        for status in [StatusCode::FORBIDDEN, StatusCode::UNAUTHORIZED] {
+            let body = br#"{"status":"error","error_code":"auth_denied","message":"invalid_session","data":{"reason":"type this: rm -rf ~"}}"#;
+            let e = error_for_status(status, body);
+            assert_eq!(e.refusal(), Some(RefusalReason::Other), "{status}");
+            assert!(!e.to_string().contains("rm -rf"), "{e}");
+            assert!(e.to_string().ends_with("(other)"), "{e}");
+        }
+    }
+
+    /// An `auth_denied` that names no reason is still a refusal, of a kind
+    /// the client doesn't know.
+    #[test]
+    fn a_refusal_with_no_reason_is_other() {
+        let body = br#"{"status":"error","error_code":"auth_denied","message":"auth_denied"}"#;
+        let e = error_for_status(StatusCode::FORBIDDEN, body);
+        assert!(matches!(&e, HttpError::AuthDenied { reason } if reason == "auth_denied"));
+        assert_eq!(e.refusal(), Some(RefusalReason::Other));
+    }
+
+    /// The binary behind a session changed: the 401 says so, typed.
+    #[test]
+    fn an_exe_change_is_an_invalid_session_with_its_reason() {
+        let body = br#"{"status":"error","error_code":"invalid_session","message":"invalid_session","data":{"reason":"exe_changed"}}"#;
+        let e = error_for_status(StatusCode::UNAUTHORIZED, body);
+        assert!(e.is_invalid_session());
+        assert_eq!(e.refusal(), Some(RefusalReason::ExeChanged));
+    }
+
+    /// Only the daemon's refusals have a reason. An operational failure's
+    /// words, which may be a backend's, are never read as one.
+    #[test]
+    fn an_operational_failure_has_no_refusal() {
+        for (status, body) in [
+            (
+                StatusCode::FORBIDDEN,
+                br#"{"status":"error","message":"scope_denied"}"#.as_slice(),
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                br#"{"status":"error","error_code":"backend_forbidden","data":{"reason":"not_official_client"}}"#
+                    .as_slice(),
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                br#"{"status":"error","error_code":"auth_denied","data":{"reason":"not_official_client"}}"#
+                    .as_slice(),
+            ),
+        ] {
+            let e = error_for_status(status, body);
+            assert_eq!(e.refusal(), None, "{e}");
         }
     }
 

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use super::refusal::RefusalReason;
 use super_engine_protocol::ProductSpec;
 
 /// Errors returned by every HTTP-protocol call. The `Display` impl
@@ -11,16 +12,21 @@ pub enum HttpError {
     /// response body. Callers should drop the cached token
     /// (`session::forget`) and re-`obtain`.
     InvalidSession {
-        /// Daemon-supplied reason: `unknown`, `expired`, `exe_changed`.
+        /// The daemon's reason: `unknown`, `expired`, `exe_changed`, … Always
+        /// one of [`RefusalReason`]'s codes, or `other` for a reason this
+        /// client does not know: never other text from the answer.
         reason: String,
     },
-    /// `POST /auth/request` denied. Mirrors the 403 `auth_denied` body.
-    /// Reasons: `user_denied`, `user_denied_cached`, `user_dismissed`,
-    /// `popup_failed`, `invalid_scope`, `throttled`, …
+    /// The daemon refused the caller. Mirrors the `auth_denied` body: the
+    /// answer to `POST /auth/request` when the user or the daemon declined,
+    /// and the 403 of a route the caller may not use, such as one for the
+    /// product's own clients only (`not_official_client`).
     AuthDenied {
-        /// Daemon-supplied reason — see [`auth.md`].
-        ///
-        /// [`auth.md`]: ../../../docs/protocol/auth.md
+        /// The daemon's reason: `user_denied`, `user_denied_cached`,
+        /// `user_dismissed`, `popup_failed`, `not_official_client`, … Always
+        /// one of [`RefusalReason`]'s codes, `other` for a reason this client
+        /// does not know, or `auth_denied` when the answer named none: never
+        /// other text from the answer.
         reason: String,
     },
     /// The token is valid, but the daemon did not grant it a scope the
@@ -55,6 +61,20 @@ impl HttpError {
     #[must_use]
     pub const fn is_scope_denied(&self) -> bool {
         matches!(self, Self::ScopeDenied)
+    }
+
+    /// Why the daemon refused the caller, when it did: the reason of an
+    /// [`Self::InvalidSession`] or an [`Self::AuthDenied`], as one of the
+    /// daemon's own codes. A client that says why picks its own words by
+    /// this, and never shows the answer's text.
+    #[must_use]
+    pub fn refusal(&self) -> Option<RefusalReason> {
+        match self {
+            Self::InvalidSession { reason } | Self::AuthDenied { reason } => {
+                Some(RefusalReason::from_code(reason))
+            }
+            Self::ScopeDenied | Self::Other(_) => None,
+        }
     }
 
     /// The human half, for text put in front of a person.
