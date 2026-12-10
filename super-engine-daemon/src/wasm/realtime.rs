@@ -48,8 +48,8 @@ wasmtime::component::bindgen!({
     },
 });
 
-// Re-export the generated wire types so later tasks can name them without
-// reaching into the generated module path.
+// Re-export the generated `WsError`, and the plain frame types that live in
+// `crate::realtime`, so later tasks can name them from here.
 pub use self::super_engine::realtime::ws::WsError;
 pub use crate::realtime::{
     CONSUMER_INCOMING_CAPACITY, CloseFrame, ConsumerStreamTransport, WsFrame,
