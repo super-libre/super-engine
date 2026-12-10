@@ -8,7 +8,9 @@ use std::path::Path;
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Security::{RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY};
-use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, ImpersonateNamedPipeClient};
+use windows_sys::Win32::System::Pipes::{
+    GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, ImpersonateNamedPipeClient,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
 use super::security::SecurityDescriptor;
@@ -145,4 +147,46 @@ fn client_user(pipe: HANDLE) -> io::Result<UserSid> {
     }
     let token = Handle(token);
     UserSid::of_token(token.0)
+}
+
+/// Connect to the pipe a subprocess backend serves for `socket_path`, and
+/// return it with the id of the process serving it.
+///
+/// For a moment after the backend accepts a connection, every instance of
+/// its pipe can be taken. Opening it then fails with `ERROR_PIPE_BUSY`, so
+/// this waits and tries again for up to a second, as a client's connect to
+/// the daemon does.
+///
+/// # Errors
+/// `NotFound` when nothing serves the pipe, the last error when every
+/// instance stayed busy, or the error asking for the server's process id.
+#[cfg(feature = "subprocess")]
+pub async fn connect_backend(
+    socket_path: &Path,
+) -> io::Result<(tokio::net::windows::named_pipe::NamedPipeClient, u32)> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    /// `ERROR_PIPE_BUSY`.
+    const PIPE_BUSY: i32 = 231;
+    const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+    const RETRY: std::time::Duration = std::time::Duration::from_millis(20);
+
+    let name = super_engine_protocol::runtime::pipe_name(socket_path);
+    let deadline = tokio::time::Instant::now() + BUSY_WAIT;
+    let pipe = loop {
+        match ClientOptions::new().open(&name) {
+            Err(e)
+                if e.raw_os_error() == Some(PIPE_BUSY)
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(RETRY).await;
+            }
+            result => break result?,
+        }
+    };
+    let mut server = 0u32;
+    // SAFETY: `pipe` is a connected client end; `server` is an out pointer.
+    if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &raw mut server) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((pipe, server))
 }

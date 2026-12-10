@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Windows: who is on the other end of the daemon's named pipe, and the
-//! handles, tokens and SIDs that question is answered with.
+//! Windows: who is on the other end of the daemon's named pipe, the job a
+//! backend runs in, and the handles, tokens and SIDs they are built from.
 //!
 //! - [`pipe`]: the daemon's named pipe, with an ACL that admits only this
 //!   user and `SYSTEM`, and what the daemon learns about each client.
 //! - [`security`]: the pipe's security descriptor, and the owner and ACL of
 //!   a file the daemon trusts by its location.
+//! - [`job`]: the job object a subprocess backend runs in.
 //!
 //! On Unix the kernel names a socket's peer (`SO_PEERCRED`). A named pipe
 //! does the same through `GetNamedPipeClientProcessId`, and its client's user
 //! is read from the connection by impersonating the client for one token
 //! query.
 
+#[cfg(feature = "subprocess")]
+pub mod job;
 pub mod pipe;
 pub mod security;
 

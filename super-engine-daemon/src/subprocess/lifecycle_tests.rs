@@ -3,7 +3,8 @@
 //! served in-process, which stands in for the sandbox and can be killed.
 //!
 //! Everything but the sandbox is the real path: the claim, the socket and
-//! cache directories, the requests over the Unix socket, the status polls.
+//! cache directories, the requests over the Unix socket (the named pipe on
+//! Windows), the status polls.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -12,9 +13,48 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use super_engine_protocol::test_product::TEST;
-use tokio::net::UnixListener;
 
 use super::*;
+
+/// Where the stand-in serves: the Unix socket at its path.
+#[cfg(unix)]
+struct Listener(tokio::net::UnixListener);
+
+#[cfg(unix)]
+impl Listener {
+    fn bind(socket: &Path) -> std::io::Result<Self> {
+        tokio::net::UnixListener::bind(socket).map(Self)
+    }
+
+    async fn accept(&mut self) -> std::io::Result<tokio::net::UnixStream> {
+        self.0.accept().await.map(|(stream, _)| stream)
+    }
+}
+
+/// Where the stand-in serves on Windows: the named pipe its socket path
+/// names, as a backend serves it.
+#[cfg(windows)]
+struct Listener {
+    name: String,
+    next: tokio::net::windows::named_pipe::NamedPipeServer,
+}
+
+#[cfg(windows)]
+impl Listener {
+    fn bind(socket: &Path) -> std::io::Result<Self> {
+        let name = super_engine_protocol::runtime::pipe_name(socket);
+        let next = tokio::net::windows::named_pipe::ServerOptions::new().create(&name)?;
+        Ok(Self { name, next })
+    }
+
+    async fn accept(
+        &mut self,
+    ) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+        self.next.connect().await?;
+        let next = tokio::net::windows::named_pipe::ServerOptions::new().create(&self.name)?;
+        Ok(std::mem::replace(&mut self.next, next))
+    }
+}
 
 /// A test's stand-in backend: how it answers a prepare, and what it was
 /// asked across every time it was started. Cloned into each server it runs,
@@ -152,7 +192,7 @@ impl Fake {
         // What the platform spawners do too: a socket left by an earlier start
         // would refuse the bind.
         let _ = std::fs::remove_file(socket);
-        let listener = UnixListener::bind(socket)?;
+        let mut listener = Listener::bind(socket)?;
         let process = Arc::new(Process {
             start,
             state: parking_lot::Mutex::new(State::Starting),
@@ -166,7 +206,7 @@ impl Fake {
             loop {
                 let stream = tokio::select! {
                     accepted = listener.accept() => match accepted {
-                        Ok((stream, _)) => stream,
+                        Ok(stream) => stream,
                         Err(_) => return,
                     },
                     () = process.died.notified() => return,
@@ -263,6 +303,12 @@ impl Supervise for FakeSupervisor {
 
     fn stop(&mut self) -> BoxFuture<'_, ()> {
         Box::pin(self.fake.kill(&self.socket))
+    }
+
+    /// The stand-in serves from this process.
+    #[cfg(windows)]
+    fn runs(&self, pid: u32) -> bool {
+        pid == std::process::id()
     }
 }
 

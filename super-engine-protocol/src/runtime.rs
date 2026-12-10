@@ -174,7 +174,7 @@ pub fn secure_runtime_path(product: &ProductSpec, relative: &str) -> std::path::
             log::warn!("Canonical runtime path {relative} outside allowed directories, fallback");
             return fallback();
         }
-        canonical
+        plain_path(canonical)
     } else {
         path
     }
@@ -273,6 +273,39 @@ pub fn pipe_name(path: &std::path::Path) -> String {
 
 /// The prefix Windows spells a canonical path with: `\\?\C:\...`.
 const VERBATIM_PREFIX: &str = r"\\?\";
+
+/// `path` without the `\\?\` prefix Windows gives a canonical path, when
+/// the rest is an ordinary drive path that does not need it. Unchanged on
+/// Unix.
+///
+/// The daemon canonicalizes the folders it hands a backend, and on Windows
+/// that spells them `\\?\C:\...`. Rust opens such a path, but C code a
+/// backend links may not: espeak-ng's `fopen` is one that cannot. A path the
+/// prefix is needed for (a UNC path, or one over `MAX_PATH`) keeps it.
+#[must_use]
+pub fn plain_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    #[cfg(windows)]
+    if let Some(plain) = path.to_str().and_then(strip_verbatim_drive) {
+        return std::path::PathBuf::from(plain);
+    }
+    path
+}
+
+/// `path` after its `\\?\` prefix, when what follows is a drive path
+/// (`C:\...`) short enough to need no prefix: under `MAX_PATH`, 260.
+///
+/// A pure function of the text, so it is tested on every platform.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn strip_verbatim_drive(path: &str) -> Option<&str> {
+    /// `MAX_PATH`: the longest path, terminator included, that Windows opens
+    /// without the prefix.
+    const MAX_PATH: usize = 260;
+    let rest = path.strip_prefix(VERBATIM_PREFIX)?;
+    let bytes = rest.as_bytes();
+    let drive =
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    (drive && rest.encode_utf16().count() < MAX_PATH).then_some(rest)
+}
 
 #[cfg(test)]
 mod tests {
@@ -461,5 +494,36 @@ mod tests {
         let other = pipe_name(std::path::Path::new(r"C:\x\other\super-other-http.sock"));
         assert_ne!(daemon, backend);
         assert_ne!(daemon, other);
+    }
+
+    /// A backend is handed its folders as plain drive paths, and a path that
+    /// needs the prefix keeps it.
+    #[test]
+    fn a_verbatim_drive_path_loses_its_prefix() {
+        assert_eq!(
+            strip_verbatim_drive(r"\\?\C:\Users\Ana\AppData\Local\voice\backends"),
+            Some(r"C:\Users\Ana\AppData\Local\voice\backends")
+        );
+        // Already plain: nothing to strip.
+        assert_eq!(strip_verbatim_drive(r"C:\Users\Ana"), None);
+        // A share is not a drive path.
+        assert_eq!(strip_verbatim_drive(r"\\?\UNC\server\share\x"), None);
+        // A path too long to open without the prefix keeps it.
+        let long = format!(r"\\?\C:\{}", "x".repeat(300));
+        assert_eq!(strip_verbatim_drive(&long), None);
+    }
+
+    /// `plain_path` is the identity on Unix, and strips on Windows.
+    #[test]
+    fn plain_path_strips_only_on_windows() {
+        let verbatim = std::path::PathBuf::from(r"\\?\C:\x\backends");
+        let expected = if cfg!(windows) {
+            std::path::PathBuf::from(r"C:\x\backends")
+        } else {
+            verbatim.clone()
+        };
+        assert_eq!(plain_path(verbatim), expected);
+        let unix = std::path::PathBuf::from("/run/user/1000/test/backends");
+        assert_eq!(plain_path(unix.clone()), unix);
     }
 }
