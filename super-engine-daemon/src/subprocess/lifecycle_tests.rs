@@ -329,7 +329,9 @@ impl BackendDir {
             .path()
             .join(format!("app.super-test.{test}-{}", std::process::id()));
         std::fs::create_dir_all(&path).expect("the backend dir");
-        std::fs::write(path.join(ENTRYPOINT), "").expect("the backend binary");
+        // Named as the daemon looks for it: `fake-backend.exe` on Windows.
+        std::fs::write(crate::backends::entrypoint_path(&path, ENTRYPOINT), "")
+            .expect("the backend binary");
         Self { _root: root, path }
     }
 

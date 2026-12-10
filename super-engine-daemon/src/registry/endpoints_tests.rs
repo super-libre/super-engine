@@ -543,7 +543,12 @@ description = "Test backend."
 "#,
     )
     .unwrap();
-    std::fs::write(dir.join("thing"), b"#!/bin/sh\n").unwrap();
+    // Named as the daemon looks for it: `thing.exe` on Windows.
+    std::fs::write(
+        crate::backends::entrypoint_path(dir, "thing"),
+        b"#!/bin/sh\n",
+    )
+    .unwrap();
 }
 
 /// A local import, end to end: accepted with its warning, installed in the
