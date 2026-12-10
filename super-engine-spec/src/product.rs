@@ -63,6 +63,14 @@ pub trait Product: Clone + fmt::Debug + Send + Sync + 'static {
         Ok(())
     }
 
+    /// Whether a subprocess backend declaring `contract` may set
+    /// `[capabilities] websocket`, meaning it serves realtime sessions over
+    /// its own socket. WASM backends may always set it.
+    fn subprocess_websocket(contract: Self::Contract) -> bool {
+        let _ = contract;
+        false
+    }
+
     /// The index fields for one model, as the indexer and the daemon's
     /// install paths publish them.
     ///

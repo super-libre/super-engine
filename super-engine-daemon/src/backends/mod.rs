@@ -67,17 +67,22 @@ pub fn entrypoint_path(backend_dir: &Path, entrypoint: &str) -> PathBuf {
 /// product with invariants of its own checks them after this.
 ///
 /// # Errors
-/// Returns an error if a subprocess backend declares the wasm-only
-/// `websocket` capability or a non-empty `allowed_hosts` (the transport
-/// provides no network), if an option or secret is named after a reserved path
+/// Returns an error if a subprocess backend declares the `websocket`
+/// capability under a contract generation that does not allow it (see
+/// [`Product::subprocess_websocket`]) or a non-empty `allowed_hosts` (the
+/// transport provides no network), if an option or secret is named after a reserved path
 /// segment (see [`RESERVED_SEGMENTS`]), if a model's `primary_language` is
 /// absent from its `supported_languages`, if a non-multilingual model's
 /// `supported_languages` is not exactly `[primary_language]`, or if a model
 /// sets `realtime` without the `websocket` capability.
 pub fn validate_runtime<P: Product>(m: &Manifest<P>) -> Result<()> {
-    if m.backend.kind == Kind::Subprocess && m.capabilities.websocket {
+    if m.backend.kind == Kind::Subprocess
+        && m.capabilities.websocket
+        && !P::subprocess_websocket(m.backend.contract)
+    {
         anyhow::bail!(
-            "[capabilities].websocket is wasm-only; subprocess backends cannot declare it"
+            "[capabilities].websocket on a subprocess backend needs a contract generation that allows it; {} does not",
+            m.backend.contract
         );
     }
     if m.backend.kind == Kind::Subprocess && !m.network.allowed_hosts.is_empty() {
@@ -149,7 +154,7 @@ mod tests {
     type Manifest = super_engine_spec::manifest::Manifest<TestProduct>;
 
     #[test]
-    fn subprocess_with_websocket_capability_is_rejected() {
+    fn subprocess_websocket_is_refused_where_the_generation_does_not_allow_it() {
         let toml_src = r#"
 [backend]
 source = "github.com/example/whisper"
@@ -164,8 +169,40 @@ description = "Test backend."
 websocket = true
 "#;
         let m = Manifest::parse(toml_src).expect("parse");
-        let err = validate_runtime(&m).expect_err("subprocess + websocket must fail");
-        assert!(err.to_string().contains("wasm-only"), "got: {err}");
+        let err = validate_runtime(&m).expect_err("v1 does not allow it");
+        assert!(
+            err.to_string().contains("contract generation"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn subprocess_websocket_is_allowed_where_the_generation_allows_it() {
+        let toml_src = r#"
+[backend]
+id = "app.example.whisper"
+product = "super-test"
+source = "github.com/example/whisper"
+name = "Whisper"
+version = "0.1.0"
+kind = "subprocess"
+entrypoint = "example-backend-whisper"
+contract = "v2"
+description = "Test backend."
+
+[capabilities]
+websocket = true
+
+[[models]]
+name = "realtime-model"
+multilingual = true
+primary_language = "en"
+supported_languages = ["en"]
+supported_devices = ["none"]
+realtime = true
+"#;
+        let m = Manifest::parse(toml_src).expect("parse");
+        validate_runtime(&m).expect("v2 allows it");
     }
 
     #[test]

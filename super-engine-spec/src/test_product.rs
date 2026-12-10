@@ -196,6 +196,10 @@ impl Product for TestProduct {
         registry_title: "Test backend registry",
     };
 
+    fn subprocess_websocket(contract: Contract) -> bool {
+        contract >= Contract::V2
+    }
+
     fn index_model(_capabilities: &Capabilities, model: &ModelEntry<Model>) -> IndexModel {
         IndexModel {
             role: model.product.role.to_string(),
