@@ -33,8 +33,16 @@ pub enum AssetError {
     TarEscape { file: String, entry: String },
     #[error("tarball `{file}` breaches the unpack budget: {reason}")]
     TarBudget { file: String, reason: String },
-    #[error("tarball `{file}` does not contain `bin/{entrypoint}`")]
-    TarMissingEntrypoint { file: String, entrypoint: String },
+    #[error(
+        "tarball `{file}` holds neither `{expected}` nor `bin/{expected}`, its entrypoint for {target}"
+    )]
+    TarMissingEntrypoint {
+        file: String,
+        /// The entrypoint's file name for the asset's target: with `.exe` for
+        /// Windows. See [`super_engine_spec::manifest::entrypoint_file_name`].
+        expected: String,
+        target: String,
+    },
     #[error(transparent)]
     Http(#[from] anyhow::Error),
     #[error(transparent)]
@@ -174,13 +182,16 @@ pub async fn fetch_manifest_asset(
 
 /// Validate that the reassembled subprocess archive — the in-order
 /// concatenation of `parts` (one entry for a single-file asset) — is a
-/// `.tar.gz` containing `bin/<entrypoint>` with no path-escaping or symlink
-/// entries. Streams the parts through the decoder so a multi-GB archive is
-/// never held in memory.
+/// `.tar.gz` holding the entrypoint, as `bin/<entrypoint>` or at its declared
+/// path, with no path-escaping or symlink entries. The entrypoint is named for
+/// the asset's `target`: `<entrypoint>.exe` in a build for Windows, as the
+/// daemon looks for it there. Streams the parts through the decoder so a
+/// multi-GB archive is never held in memory.
 pub fn validate_subprocess_parts(
     parts: &[PathBuf],
     file: &str,
     entrypoint: &str,
+    target: &str,
 ) -> Result<(), AssetError> {
     // Compressed size = sum of the part files; the unpack budget scales with it
     // so the indexer applies the same zip-bomb ceiling the daemon enforces at
@@ -192,21 +203,26 @@ pub fn validate_subprocess_parts(
         let f = std::fs::File::open(p)?;
         chained = Box::new(chained.chain(f));
     }
-    validate_tarball_read(file, entrypoint, chained, unpack_cap(compressed))
+    validate_tarball_read(file, entrypoint, target, chained, unpack_cap(compressed))
 }
 
 /// The tar-content checks, over any reader: rejects path-traversal and symlink
 /// entries (the shared [`tar_entry_unsafe_reason`] predicate), enforces the
 /// per-entry and total unpack budgets ([`tar_budget_step`], `total_cap` from
 /// [`unpack_cap`]), and requires `bin/<entrypoint>` (or the bare entrypoint
-/// path). The safety predicate and budgets are the exact ones the daemon
-/// applies at install.
+/// path), named for `target`. The safety predicate, the budgets and the
+/// entrypoint's name are the exact ones the daemon applies at install.
 fn validate_tarball_read<R: Read>(
     file: &str,
     entrypoint: &str,
+    target: &str,
     r: R,
     total_cap: u64,
 ) -> Result<(), AssetError> {
+    let expected = super_engine_spec::manifest::entrypoint_file_name(
+        entrypoint,
+        super_engine_spec::manifest::is_windows_target(target),
+    );
     let gz = flate2::read::GzDecoder::new(r);
     let mut archive = tar::Archive::new(gz);
     let mut found_entrypoint = false;
@@ -229,23 +245,37 @@ fn validate_tarball_read<R: Read>(
             }
         })?;
         // Accept the entrypoint at its declared path (e.g. `bin/backend`),
-        // or the legacy bare-name-under-bin form (`bin/<entrypoint>`).
-        if s == entrypoint || s == format!("bin/{entrypoint}") {
+        // or the legacy bare-name-under-bin form (`bin/<entrypoint>`). A
+        // Windows build's is `<entrypoint>.exe`, and only that: a bare name
+        // there is not a Windows executable, and a `.exe` anywhere else is
+        // not the entrypoint.
+        if s == expected || s == format!("bin/{expected}") {
             found_entrypoint = true;
         }
     }
     if !found_entrypoint {
         return Err(AssetError::TarMissingEntrypoint {
             file: file.into(),
-            entrypoint: entrypoint.into(),
+            expected: expected.into_owned(),
+            target: target.into(),
         });
     }
     Ok(())
 }
 
+/// The target the tests that are not about the target validate for.
+#[cfg(test)]
+const LINUX: &str = "x86_64-unknown-linux-gnu";
+
 #[cfg(test)]
 fn validate_tarball(file: &str, entrypoint: &str, bytes: &[u8]) -> Result<(), AssetError> {
-    validate_tarball_read(file, entrypoint, bytes, unpack_cap(bytes.len() as u64))
+    validate_tarball_read(
+        file,
+        entrypoint,
+        LINUX,
+        bytes,
+        unpack_cap(bytes.len() as u64),
+    )
 }
 
 #[cfg(test)]
@@ -302,13 +332,13 @@ mod tests {
             tb.append_data(&mut h, "bin/backend", &body[..]).unwrap();
         });
         // total_cap = 100 < the 200-byte entry.
-        let err = validate_tarball_read("v.tar.gz", "backend", &bytes[..], 100).unwrap_err();
+        let err = validate_tarball_read("v.tar.gz", "backend", LINUX, &bytes[..], 100).unwrap_err();
         assert!(
             matches!(err, AssetError::TarBudget { .. }),
             "expected TarBudget, got {err:?}"
         );
         // The same archive validates when the cap is generous.
-        validate_tarball_read("v.tar.gz", "backend", &bytes[..], 10_000).unwrap();
+        validate_tarball_read("v.tar.gz", "backend", LINUX, &bytes[..], 10_000).unwrap();
     }
 
     #[test]
@@ -322,6 +352,98 @@ mod tests {
         });
         let err = validate_tarball("v.tar.gz", "backend", &bytes).unwrap_err();
         assert!(matches!(err, AssetError::TarMissingEntrypoint { .. }));
+    }
+
+    /// A tarball holding one executable file at `path`.
+    fn tarball_with(path: &str) -> Vec<u8> {
+        make_tarball(|tb| {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(3);
+            h.set_mode(0o755);
+            h.set_cksum();
+            tb.append_data(&mut h, path, &b"abc"[..]).unwrap();
+        })
+    }
+
+    const WINDOWS: &str = "x86_64-pc-windows-msvc";
+
+    /// A Windows build holds `<entrypoint>.exe`, at its root or under `bin/`.
+    #[test]
+    fn a_windows_build_holds_its_entrypoint_as_an_exe() {
+        for path in ["backend.exe", "bin/backend.exe"] {
+            validate_tarball_read(
+                "w.tar.gz",
+                "backend",
+                WINDOWS,
+                &tarball_with(path)[..],
+                10_000,
+            )
+            .unwrap_or_else(|e| panic!("{path}: {e}"));
+        }
+    }
+
+    /// A Windows build with the bare name is refused, as the daemon on
+    /// Windows looks only for the `.exe`. The error names the file it wanted.
+    #[test]
+    fn a_windows_build_with_the_bare_name_is_refused() {
+        let err = validate_tarball_read(
+            "w.tar.gz",
+            "backend",
+            WINDOWS,
+            &tarball_with("backend")[..],
+            10_000,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, AssetError::TarMissingEntrypoint { ref expected, .. } if expected == "backend.exe"),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("`backend.exe`"), "{err}");
+        assert!(err.to_string().contains(WINDOWS), "{err}");
+    }
+
+    /// A `.exe` is not the entrypoint of a Linux or macOS build.
+    #[test]
+    fn an_exe_is_not_the_entrypoint_off_windows() {
+        for target in [LINUX, "aarch64-apple-darwin"] {
+            let err = validate_tarball_read(
+                "l.tar.gz",
+                "backend",
+                target,
+                &tarball_with("backend.exe")[..],
+                10_000,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, AssetError::TarMissingEntrypoint { ref expected, .. } if expected == "backend"),
+                "{target}: {err:?}"
+            );
+        }
+    }
+
+    /// An entrypoint the manifest already names with `.exe` is that file on
+    /// Windows too, not `.exe.exe`.
+    #[test]
+    fn a_declared_exe_entrypoint_is_taken_as_named() {
+        validate_tarball_read(
+            "w.tar.gz",
+            "backend.exe",
+            WINDOWS,
+            &tarball_with("backend.exe")[..],
+            10_000,
+        )
+        .unwrap();
+    }
+
+    /// The multi-part path names the entrypoint for the target too.
+    #[test]
+    fn a_windows_build_in_parts_holds_its_exe() {
+        let bytes = tarball_with("bin/backend.exe");
+        let dir = tempfile::tempdir().unwrap();
+        let p0 = dir.path().join("w.part00");
+        std::fs::write(&p0, &bytes).unwrap();
+        validate_subprocess_parts(&[p0.clone()], "w.tar.gz", "backend", WINDOWS).unwrap();
+        assert!(validate_subprocess_parts(&[p0], "w.tar.gz", "backend", LINUX).is_err());
     }
 
     /// Build a minimal tar.gz from raw bytes, bypassing `tar::Builder`'s path
@@ -386,7 +508,7 @@ mod tests {
         let p1 = dir.path().join("a.part01");
         std::fs::write(&p0, &bytes[..mid]).unwrap();
         std::fs::write(&p1, &bytes[mid..]).unwrap();
-        validate_subprocess_parts(&[p0, p1], "q.tar.gz", "bin/backend").unwrap();
+        validate_subprocess_parts(&[p0, p1], "q.tar.gz", "bin/backend", LINUX).unwrap();
     }
 
     /// Parts concatenated out of order do not reassemble into a valid archive.
@@ -406,6 +528,6 @@ mod tests {
         std::fs::write(&p0, &bytes[..mid]).unwrap();
         std::fs::write(&p1, &bytes[mid..]).unwrap();
         // Swapped order → corrupt gzip → an error (not a clean archive).
-        assert!(validate_subprocess_parts(&[p1, p0], "q.tar.gz", "bin/backend").is_err());
+        assert!(validate_subprocess_parts(&[p1, p0], "q.tar.gz", "bin/backend", LINUX).is_err());
     }
 }

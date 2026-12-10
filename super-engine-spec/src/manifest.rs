@@ -268,8 +268,10 @@ pub struct Assets {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SubprocessAsset {
     /// Single-file archive: the filename on the GitHub release (`.tar.gz`).
-    /// Mutually exclusive with `parts`. The archive must contain
-    /// `bin/<entrypoint>`.
+    /// Mutually exclusive with `parts`. The archive must contain the
+    /// entrypoint at its root or under `bin/`, named as
+    /// [`SubprocessAsset::entrypoint_file_name`] says: `<entrypoint>.exe` in
+    /// a build for Windows.
     #[serde(default)]
     pub file: Option<String>,
     /// Multi-part archive: ordered release filenames whose byte-for-byte
@@ -365,6 +367,19 @@ impl SubprocessAsset {
         self.file.is_none()
     }
 
+    /// Whether this build is for Windows. See [`is_windows_target`].
+    #[must_use]
+    pub fn is_windows(&self) -> bool {
+        is_windows_target(&self.target)
+    }
+
+    /// The file `entrypoint` names in this build's archive. See
+    /// [`entrypoint_file_name`].
+    #[must_use]
+    pub fn entrypoint_file_name<'a>(&self, entrypoint: &'a str) -> std::borrow::Cow<'a, str> {
+        entrypoint_file_name(entrypoint, self.is_windows())
+    }
+
     /// A short label for diagnostics (the `file`, else the first part).
     #[must_use]
     pub fn label(&self) -> String {
@@ -372,6 +387,33 @@ impl SubprocessAsset {
             .clone()
             .or_else(|| self.parts.first().cloned())
             .unwrap_or_else(|| "<unnamed subprocess asset>".into())
+    }
+}
+
+/// Whether the Rust target triple `target` is a Windows one, such as
+/// `x86_64-pc-windows-msvc`: its OS, the third part, is `windows`.
+#[must_use]
+pub fn is_windows_target(target: &str) -> bool {
+    target.split('-').nth(2) == Some("windows")
+}
+
+/// The file a backend's `entrypoint` names in a build for Windows, when
+/// `windows`, or for any other platform.
+///
+/// A manifest names its entrypoint once, for every platform, and a Windows
+/// executable is `<name>.exe`. So on Windows an entrypoint with no extension
+/// names that `.exe`. One with an extension (`backend.wasm`, `backend.exe`)
+/// names itself everywhere.
+///
+/// The daemon finds an installed backend's entrypoint by this, and the
+/// indexer requires it in a Windows build's archive by this, so the two agree
+/// on what a Windows build holds.
+#[must_use]
+pub fn entrypoint_file_name(entrypoint: &str, windows: bool) -> std::borrow::Cow<'_, str> {
+    if windows && Path::new(entrypoint).extension().is_none() {
+        std::borrow::Cow::Owned(format!("{entrypoint}.exe"))
+    } else {
+        std::borrow::Cow::Borrowed(entrypoint)
     }
 }
 
@@ -1552,6 +1594,38 @@ enum ContractFields {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Windows triple is told by its OS part, whatever its vendor or ABI.
+    #[test]
+    fn a_windows_target_is_told_by_its_os() {
+        for windows in [
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+            "x86_64-pc-windows-gnu",
+        ] {
+            assert!(is_windows_target(windows), "{windows}");
+        }
+        for other in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "wasm32-wasip2",
+            "windows",
+        ] {
+            assert!(!is_windows_target(other), "{other}");
+        }
+    }
+
+    /// On Windows an entrypoint with no extension names its `.exe`; one with
+    /// an extension names itself, and nothing changes anywhere else.
+    #[test]
+    fn an_entrypoint_names_its_exe_only_on_windows() {
+        assert_eq!(entrypoint_file_name("backend", true), "backend.exe");
+        assert_eq!(entrypoint_file_name("bin/backend", true), "bin/backend.exe");
+        assert_eq!(entrypoint_file_name("backend.exe", true), "backend.exe");
+        assert_eq!(entrypoint_file_name("backend.wasm", true), "backend.wasm");
+        assert_eq!(entrypoint_file_name("backend", false), "backend");
+        assert_eq!(entrypoint_file_name("backend.wasm", false), "backend.wasm");
+    }
     use crate::test_product::{Contract, Role as ModelRole, TestProduct};
 
     type Manifest = super::Manifest<TestProduct>;
