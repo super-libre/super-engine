@@ -8,10 +8,17 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use futures_util::{SinkExt, StreamExt};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::Role;
+
+use crate::realtime::WsFrame;
 use super_engine_protocol::test_product::TEST;
 
 use super::*;
@@ -85,6 +92,8 @@ struct Seen {
     starts: AtomicUsize,
     /// Each `POST`, in order: its path, its body, and which start it reached.
     posts: parking_lot::Mutex<Vec<Post>>,
+    /// The headers of the latest upgrade request to `/v1/echo`.
+    upgrade_headers: parking_lot::Mutex<Vec<(String, String)>>,
     /// The server of the latest start, while it runs.
     running: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -133,6 +142,55 @@ impl Fake {
 
     fn posts(&self) -> Vec<Post> {
         self.0.posts.lock().clone()
+    }
+
+    /// A header of the latest upgrade request, by name.
+    fn header(&self, name: &str) -> Option<String> {
+        self.0
+            .upgrade_headers
+            .lock()
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    }
+
+    /// Answer `GET /v1/echo` with an upgrade to a WebSocket that echoes text
+    /// and binary frames, and closes after echoing the text `bye`.
+    fn upgrade(&self, mut req: Request<Incoming>) -> Option<Response<Full<Bytes>>> {
+        let key = req.headers().get("sec-websocket-key")?.as_bytes().to_vec();
+        *self.0.upgrade_headers.lock() = req
+            .headers()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string(),
+                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
+        let upgraded = hyper::upgrade::on(&mut req);
+        tokio::spawn(async move {
+            let Ok(upgraded) = upgraded.await else { return };
+            let mut ws =
+                WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
+            while let Some(Ok(message)) = ws.next().await {
+                let bye = matches!(&message, Message::Text(t) if t.as_str() == "bye");
+                if matches!(message, Message::Text(_) | Message::Binary(_)) {
+                    let _ = ws.send(message).await;
+                }
+                if bye {
+                    let _ = ws.close(None).await;
+                    return;
+                }
+            }
+        });
+        Response::builder()
+            .status(101)
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-accept", derive_accept_key(&key))
+            .body(Full::new(Bytes::new()))
+            .ok()
     }
 
     fn starts(&self) -> usize {
@@ -217,6 +275,9 @@ impl Fake {
                     let fake = fake.clone();
                     let process = Arc::clone(&process);
                     async move {
+                        if req.method() == hyper::Method::GET && req.uri().path() == "/v1/echo" {
+                            return fake.upgrade(req).ok_or("an upgrade request");
+                        }
                         let method = req.method().clone();
                         let path = req.uri().path().to_string();
                         let body = req
@@ -240,6 +301,7 @@ impl Fake {
                 connections.spawn(async move {
                     let _ = http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), service)
+                        .with_upgrades()
                         .await;
                 });
             }
@@ -551,5 +613,63 @@ async fn a_backend_that_dies_in_its_prepare_still_loads() {
             },
         ]
     );
+    backend.shutdown().await;
+}
+
+/// A started, loaded backend on the stand-in, with one context header.
+async fn loaded_backend(test: &str) -> (BackendDir, Fake, SubprocessBackend) {
+    let dir = BackendDir::new(test);
+    let fake = Fake::default();
+    let mut start = dir.start();
+    start.context_headers = vec![("x-test-secret".into(), "s".into())];
+    let mut backend = SubprocessBackend::start_with(&TEST, start, Arc::new(fake.clone()))
+        .await
+        .expect("the backend starts");
+    backend.load(None).await.expect("the backend loads");
+    (dir, fake, backend)
+}
+
+/// A WebSocket session over the backend's own socket carries text and binary
+/// frames both ways, ends with the peer's close, and sends the request's
+/// headers with the instance's context.
+#[tokio::test]
+async fn a_websocket_session_carries_frames_both_ways() {
+    let (_dir, fake, mut backend) = loaded_backend("ws-frames").await;
+    let mut socket = backend
+        .websocket("/v1/echo", &[("x-test-model".into(), "m".into())])
+        .await
+        .unwrap();
+    socket.send(WsFrame::Text("hello".into())).await.unwrap();
+    socket.send(WsFrame::Binary(vec![1, 2])).await.unwrap();
+    socket.send(WsFrame::Text("bye".into())).await.unwrap();
+    assert_eq!(
+        socket.next().await.unwrap().unwrap(),
+        WsFrame::Text("hello".into())
+    );
+    assert_eq!(
+        socket.next().await.unwrap().unwrap(),
+        WsFrame::Binary(vec![1, 2])
+    );
+    assert_eq!(
+        socket.next().await.unwrap().unwrap(),
+        WsFrame::Text("bye".into())
+    );
+    assert!(matches!(socket.next().await, Some(Ok(WsFrame::Close(_)))));
+    assert!(socket.next().await.is_none());
+    assert_eq!(fake.header("x-test-model"), Some("m".into()));
+    assert_eq!(fake.header("x-test-secret"), Some("s".into()));
+    backend.shutdown().await;
+}
+
+/// An upgrade the backend refuses is no session.
+#[tokio::test]
+async fn a_refused_upgrade_is_an_error() {
+    let (_dir, _fake, mut backend) = loaded_backend("ws-refused").await;
+    let err = backend
+        .websocket("/v1/missing", &[])
+        .await
+        .err()
+        .expect("a 404 is no session");
+    assert!(err.to_string().contains("404"), "got: {err}");
     backend.shutdown().await;
 }

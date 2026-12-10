@@ -40,6 +40,13 @@ use super_engine_protocol::models::load_progress::LoadProgress;
 use super_engine_spec::manifest::Device;
 #[cfg(unix)]
 use tokio::net::UnixStream;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::handshake::client::generate_key;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::Role;
+
+mod websocket;
+pub use websocket::BackendSocket;
 
 #[cfg(windows)]
 mod job;
@@ -728,15 +735,41 @@ impl SubprocessBackend {
         headers: &[(String, String)],
         body: Vec<u8>,
     ) -> Result<(hyper::Response<hyper::body::Incoming>, Connection)> {
-        let stream = self.connect().await?;
-        let io = TokioIo::new(stream);
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
-        // The connection task must keep running while the body streams — the
-        // response is not complete when `send_request` resolves.
-        let connection = Connection(tokio::spawn(async move {
-            let _ = conn.await;
-        }));
+        let (mut sender, connection) = self.dial().await?;
+        let req = self
+            .request_builder(method, path, headers)
+            .body(Full::new(Bytes::from(body)))?;
 
+        let resp = sender.send_request(req).await?;
+        Ok((resp, connection))
+    }
+
+    /// An HTTP/1 connection to the backend, with the task that drives it.
+    /// The task must keep running while a body streams, or after an upgrade
+    /// while the upgraded socket is in use. It serves upgrades, which a plain
+    /// request never asks for.
+    async fn dial(
+        &self,
+    ) -> Result<(
+        hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+        Connection,
+    )> {
+        let stream = self.connect().await?;
+        let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+        let connection = Connection(tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        }));
+        Ok((sender, connection))
+    }
+
+    /// A request to the backend with its headers: `headers`, plus the
+    /// instance's context headers that `headers` does not name.
+    fn request_builder(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+    ) -> hyper::http::request::Builder {
         let mut builder = hyper::Request::builder()
             .method(method)
             .uri(path)
@@ -745,10 +778,50 @@ impl SubprocessBackend {
         for (k, v) in request_headers(headers, &context) {
             builder = builder.header(k.as_str(), v.as_str());
         }
-        let req = builder.body(Full::new(Bytes::from(body)))?;
+        builder
+    }
 
-        let resp = sender.send_request(req).await?;
-        Ok((resp, connection))
+    /// Open a WebSocket session to the backend at `path`, carrying `headers`
+    /// and the instance's context as [`Self::request`] does.
+    ///
+    /// # Errors
+    /// Returns an error if the socket dial or the handshake fails, if the
+    /// backend answers anything but `101`, or if its accept key is wrong.
+    pub async fn websocket(
+        &self,
+        path: &str,
+        headers: &[(String, String)],
+    ) -> Result<BackendSocket> {
+        let (mut sender, connection) = self.dial().await?;
+        let key = generate_key();
+        let req = self
+            .request_builder("GET", path, headers)
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", key.as_str())
+            .body(Full::new(Bytes::new()))?;
+        let mut resp = sender.send_request(req).await?;
+        let status = resp.status();
+        if status != hyper::StatusCode::SWITCHING_PROTOCOLS {
+            let body = resp.into_body().collect().await?.to_bytes();
+            bail!(
+                "the backend refused the WebSocket upgrade of {path} with {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        let accepted = resp
+            .headers()
+            .get("sec-websocket-accept")
+            .and_then(|v| v.to_str().ok());
+        if accepted != Some(derive_accept_key(key.as_bytes()).as_str()) {
+            bail!("the backend's answer to the WebSocket upgrade of {path} has a wrong accept key");
+        }
+        let upgraded = hyper::upgrade::on(&mut resp)
+            .await
+            .with_context(|| format!("upgrade {path} to a WebSocket"))?;
+        let ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Client, None).await;
+        Ok(BackendSocket::new(ws, connection))
     }
 
     /// Open a connection to the backend's socket.
