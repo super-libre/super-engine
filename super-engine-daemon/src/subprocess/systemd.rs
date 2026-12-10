@@ -344,7 +344,10 @@ pub(super) async fn spawn_sandboxed(s: &Sandbox<'_>) -> Result<Unit> {
         .arg(format!("--unit={unit}"))
         .arg("--quiet")
         // Garbage-collect the transient unit when it exits/fails.
-        .arg("--collect");
+        .arg("--collect")
+        // Return only once the binary runs, inside its namespaces, so the
+        // check below sees the sandbox the backend runs in.
+        .arg("--service-type=exec");
     for param in hardening_params(
         s.backend_dir,
         s.socket_dir,
@@ -365,11 +368,65 @@ pub(super) async fn spawn_sandboxed(s: &Sandbox<'_>) -> Result<Unit> {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    info!("spawned sandboxed backend unit {unit}");
-    Ok(Unit {
+    let spawned = Unit {
         name: unit,
         stopped: false,
-    })
+    };
+    // On a failure, `spawned` drops here, which stops the unit.
+    verify_confined(&spawned.name).await?;
+    info!("spawned sandboxed backend unit {}", spawned.name);
+    Ok(spawned)
+}
+
+/// Refuse a backend that systemd started without the namespaces its sandbox
+/// is made of.
+///
+/// A per-user systemd builds `PrivateNetwork=`, `ProtectSystem=` and the rest
+/// from namespaces, which need unprivileged user namespaces. Where the kernel
+/// does not allow those, the unit can still start, without them: the
+/// backend would run with the network and a writable home. So the unit's
+/// process must be in a network namespace and a mount namespace that are
+/// not the daemon's own, or it is stopped and the start fails.
+async fn verify_confined(unit: &str) -> Result<()> {
+    let main_pid = tokio::process::Command::new("systemctl")
+        .args(["--user", "show", "-p", "MainPID", "--value", unit])
+        .output()
+        .await
+        .context("failed to run systemctl to check the backend's sandbox")?;
+    let pid: u32 = String::from_utf8_lossy(&main_pid.stdout)
+        .trim()
+        .parse()
+        .with_context(|| format!("systemctl gave no process for {unit}"))?;
+    if pid == 0 {
+        // It has exited already, and runs nothing to confine. The wait for
+        // its first answer reports that, with its log.
+        return Ok(());
+    }
+    for namespace in ["net", "mnt"] {
+        if same_namespace(namespace, pid)? {
+            bail!(
+                "systemd started backend unit {unit} without its sandbox: it shares the \
+                 daemon's {namespace} namespace, so it would run with the network and a \
+                 writable home. A per-user systemd needs unprivileged user namespaces to \
+                 sandbox a unit; allow them (kernel.unprivileged_userns_clone=1, or the \
+                 AppArmor rule that blocks them) and load the model again."
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Whether process `pid` is in this process's `namespace` (`net`, `mnt`).
+fn same_namespace(namespace: &str, pid: u32) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let ours = format!("/proc/self/ns/{namespace}");
+    let theirs = format!("/proc/{pid}/ns/{namespace}");
+    let identity = |path: &str| {
+        std::fs::metadata(path)
+            .map(|m| (m.dev(), m.ino()))
+            .with_context(|| format!("cannot read {path} to check the backend's sandbox"))
+    };
+    Ok(identity(&ours)? == identity(&theirs)?)
 }
 
 /// Whether a model that declares `devices` is granted the GPU device nodes.
@@ -812,6 +869,53 @@ mod tests {
         assert!(
             ok,
             "the name must be free once the unit is stopped: {after:?}"
+        );
+    }
+
+    /// The check a spawn makes before it trusts a unit's sandbox passes for a
+    /// unit under the backends' hardening, and refuses one without it.
+    ///
+    /// Requires a systemd user session; gated behind
+    /// `SUPER_ENGINE_TEST_SANDBOX=1`.
+    #[tokio::test]
+    async fn a_unit_without_its_namespaces_is_refused() {
+        if std::env::var("SUPER_ENGINE_TEST_SANDBOX").is_err() {
+            return;
+        }
+        // Under `$HOME`, not `/tmp`, which `PrivateTmp` hides from the unit.
+        let home = PathBuf::from(std::env::var("HOME").expect("HOME"));
+        let dir = tempfile::tempdir_in(home.join(".cache")).unwrap();
+        let run = |unit: String, hardened: bool| {
+            let dir = dir.path().to_path_buf();
+            async move {
+                let mut cmd = tokio::process::Command::new("systemd-run");
+                cmd.args(["--user", &format!("--unit={unit}"), "--quiet", "--collect"])
+                    .arg("--service-type=exec");
+                if hardened {
+                    for p in hardening_params(&dir, &dir, &dir, false) {
+                        cmd.arg("-p").arg(p);
+                    }
+                }
+                let out = cmd
+                    .args(["sleep", "30"])
+                    .output()
+                    .await
+                    .expect("systemd-run");
+                assert!(out.status.success(), "{out:?}");
+                let verdict = super::verify_confined(&unit).await;
+                stop_stale_unit(&unit).await;
+                verdict
+            }
+        };
+        let id = std::process::id();
+        run(format!("super-test-backend-confined-{id}"), true)
+            .await
+            .expect("a hardened unit is confined");
+        assert!(
+            run(format!("super-test-backend-open-{id}"), false)
+                .await
+                .is_err(),
+            "a unit with no sandbox must be refused"
         );
     }
 
