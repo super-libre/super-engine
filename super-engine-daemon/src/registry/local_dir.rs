@@ -68,7 +68,7 @@ pub fn resolve<P: Product>(local_path: &Path) -> Result<IndexBackend<P::IndexMod
     // here rather than left to the loader: the install would otherwise succeed
     // and the backend fail at model load with a read error naming a path,
     // long after the operator could connect it to what they staged.
-    if !local_path.join(&m.backend.entrypoint).is_file() {
+    if !crate::backends::entrypoint_path(local_path, &m.backend.entrypoint).is_file() {
         return Err(ResolveError::NoEntrypoint(
             local_path.display().to_string(),
             m.backend.entrypoint.clone(),
@@ -171,7 +171,9 @@ description = "Test backend."
 
     #[test]
     fn rejects_missing_dir() {
-        let err = resolve(Path::new("/this/should/not/exist/super_engine_test")).unwrap_err();
+        // Absolute on every platform: a Windows path needs its drive.
+        let dir = tempdir().unwrap();
+        let err = resolve(&dir.path().join("should-not-exist")).unwrap_err();
         assert!(matches!(err, ResolveError::NotFound(_)));
     }
 

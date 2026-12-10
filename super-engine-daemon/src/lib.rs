@@ -36,6 +36,8 @@
 //!   native binary, in a sandbox, over its `/v1` socket.
 //! - [`wasm`] (feature `wasm`): running a backend shipped as a WASM
 //!   component, and its realtime WebSocket host.
+//! - `win` (Windows only): the daemon's named pipe and who is on its other
+//!   end.
 //!
 //! Everything named after the product (the state directory, the consent
 //! helper, the environment variables) comes from the
@@ -69,3 +71,5 @@ pub mod stage;
 pub mod subprocess;
 #[cfg(feature = "wasm")]
 pub mod wasm;
+#[cfg(windows)]
+pub mod win;

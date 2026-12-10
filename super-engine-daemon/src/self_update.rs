@@ -477,7 +477,7 @@ mod tests {
     use super::*;
     use super_engine_forge::{Release, ReleaseAsset, ReleaseKind};
     use super_engine_protocol::models::update_beta_optin::UpdateBetaOptIn;
-    use super_engine_protocol::test_product::{OTHER, TEST};
+    use super_engine_protocol::test_product::TEST;
 
     /// A test product daemon at 0.2.0: older than every release the mocks offer.
     fn checker() -> SelfUpdateChecker {
@@ -869,6 +869,7 @@ mod tests {
     /// sha256) — not just the unit-level `resolve_installer_asset`, which
     /// doesn't prove `run_check` actually calls it with the right release
     /// and target triple.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn run_check_populates_installer_asset_end_to_end() {
         super_engine_forge::install_crypto_provider();
@@ -1055,6 +1056,7 @@ mod tests {
     /// The releases and the installer are the product's own: a daemon checks
     /// its own product's repository and offers its own installer, even with
     /// another product's installer in the same release.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn a_product_checks_its_own_releases() {
         super_engine_forge::install_crypto_provider();
@@ -1085,7 +1087,7 @@ mod tests {
             ))
             .create_async()
             .await;
-        let checker = SelfUpdateChecker::new(&OTHER, "0.1.0");
+        let checker = SelfUpdateChecker::new(&super_engine_protocol::test_product::OTHER, "0.1.0");
         let (st, _) = checker
             .run_check(&github(s.url()), UpdateBetaOptIn::Disabled)
             .await;
@@ -1124,6 +1126,7 @@ mod target_triple_tests {
     /// architecture. Both Linux aarch64 and Apple Silicon report `aarch64`,
     /// so an arch-only match hands a Mac the Linux installer — which is a
     /// real asset with a real checksum, so nothing downstream catches it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_triple_names_this_platform() {
         let triple = target_triple().expect("this platform publishes an installer");
@@ -1138,5 +1141,13 @@ mod target_triple_tests {
             "a macOS build must not claim a non-macOS triple: {triple}"
         );
         assert!(triple.starts_with(std::env::consts::ARCH));
+    }
+
+    /// No installer is published for Windows yet, so a Windows build offers
+    /// none, and its update notice falls back to its caption.
+    #[cfg(windows)]
+    #[test]
+    fn windows_has_no_installer_yet() {
+        assert_eq!(target_triple(), None);
     }
 }

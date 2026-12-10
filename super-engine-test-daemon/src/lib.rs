@@ -38,8 +38,8 @@ use hyper::Request;
 use hyper::body::Bytes;
 use hyper::client::conn::http1::handshake;
 pub use hyper::{Method, StatusCode};
+use super_engine_client::local::connect;
 use super_engine_protocol::ProductSpec;
-use tokio::net::UnixStream;
 
 /// How long a daemon gets to start answering on its socket.
 const READY_TIMEOUT: Duration = Duration::from_mins(2);
@@ -48,8 +48,15 @@ const READY_TIMEOUT: Duration = Duration::from_mins(2);
 const READY_POLL: Duration = Duration::from_millis(100);
 
 /// The longest path a Unix socket can be bound at: `sun_path` less its
-/// terminating NUL.
-const SOCKET_PATH_MAX: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+/// terminating NUL. On Windows the path names a pipe, whose name may be 256
+/// characters, `\\.\pipe\` included.
+const SOCKET_PATH_MAX: usize = if cfg!(target_os = "macos") {
+    103
+} else if cfg!(windows) {
+    256 - r"\\.\pipe\".len()
+} else {
+    107
+};
 
 /// How long a daemon gets to finish its graceful shutdown before it is sent
 /// `SIGKILL`, so a wedged child cannot hang the suite.
@@ -209,7 +216,7 @@ impl Builder {
         let length = self.socket.as_os_str().len();
         assert!(
             length <= SOCKET_PATH_MAX,
-            "{}'s socket path is {length} bytes, and a Unix socket takes at most \
+            "{}'s socket path is {length} bytes, and its socket takes at most \
              {SOCKET_PATH_MAX} here: {}",
             self.product.display_name,
             self.socket.display()
@@ -377,7 +384,7 @@ impl TestDaemon {
             // this process's rate-limit window, which a test of that limit
             // counts itself; a connection the listener has accepted is proof
             // enough that it is up.
-            if UnixStream::connect(&self.socket).await.is_ok() {
+            if connect(&self.socket).await.is_ok() {
                 return;
             }
             tokio::time::sleep(READY_POLL).await;
@@ -433,9 +440,7 @@ async fn send(
     token: Option<&str>,
     body: Option<&serde_json::Value>,
 ) -> Result<(StatusCode, Bytes), String> {
-    let stream = UnixStream::connect(socket)
-        .await
-        .map_err(|e| format!("connect: {e}"))?;
+    let stream = connect(socket).await.map_err(|e| format!("connect: {e}"))?;
     let (mut sender, conn) = handshake::<_, Full<Bytes>>(hyper_util::rt::TokioIo::new(stream))
         .await
         .map_err(|e| format!("handshake: {e}"))?;
@@ -486,6 +491,10 @@ async fn send(
 /// uncovered. A killed daemon also skips its own shutdown, which is what stops
 /// its subprocess backends' `systemd --user` units. `SIGINT` runs that path,
 /// so the tests exercise the shutdown the daemon is written for.
+///
+/// Windows has no `SIGINT` to send a process that does not share the test's
+/// console, so there the daemon is killed at once. Its subprocess backends go
+/// with it: each runs in a job that ends when the daemon does.
 pub fn shutdown(child: &mut Child) {
     // Already gone? A test that stops its daemon mid-run reaches this having
     // reaped it, and the pid may since have been reused. Never signal that.
@@ -497,9 +506,13 @@ pub fn shutdown(child: &mut Child) {
         let _ = child.wait();
         return;
     };
+    #[cfg(unix)]
     // SAFETY: `pid` is our own child, and nothing has reaped it (the `wait`
     // calls are below), so the pid cannot have been reused.
     let _ = unsafe { libc::kill(pid, libc::SIGINT) };
+    // Windows: killed at once, as the doc above says.
+    #[cfg(windows)]
+    let _ = (pid, child.kill());
 
     let deadline = Instant::now() + SHUTDOWN_GRACE;
     while Instant::now() < deadline {
@@ -565,7 +578,7 @@ mod tests {
     /// A socket path the daemon could not bind fails the start at once,
     /// saying so, instead of after the wait for an answer that cannot come.
     #[tokio::test]
-    #[should_panic(expected = "and a Unix socket takes at most")]
+    #[should_panic(expected = "and its socket takes at most")]
     async fn a_socket_path_too_long_to_bind_fails_the_start() {
         let long = Path::new("/tmp").join("s".repeat(SOCKET_PATH_MAX));
         let builder = TestDaemon::build(&TEST, "/bin/true", "unit").socket_at(&long);
@@ -631,8 +644,16 @@ mod tests {
     /// it rather than leaving it running.
     #[tokio::test]
     async fn stop_ends_a_daemon_that_never_answered() {
-        let mut command = Command::new("sleep");
-        command.arg("30");
+        // Anything that runs for a while and opens no socket.
+        let mut command = if cfg!(windows) {
+            let mut ping = Command::new("ping");
+            ping.args(["-n", "30", "127.0.0.1"]).stdout(Stdio::null());
+            ping
+        } else {
+            let mut sleep = Command::new("sleep");
+            sleep.arg("30");
+            sleep
+        };
         let child = command.spawn().unwrap();
         let home = Home::new(&TEST, "unit");
         let mut daemon = TestDaemon {

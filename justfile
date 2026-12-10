@@ -1,3 +1,7 @@
+# Windows runs each recipe with cmd.exe, so `just` needs no POSIX shell
+# there. Every recipe is one cargo command, which reads the same to both.
+set windows-shell := ["cmd.exe", "/c"]
+
 # Clippy over the whole workspace, every feature on
 check *args:
     cargo clippy --all-features --workspace {{ args }} -- -W clippy::pedantic -D warnings -D unused_must_use

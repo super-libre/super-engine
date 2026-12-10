@@ -450,8 +450,6 @@ mod tests {
     /// owner can read; and `forget` deletes it, twice if need be.
     #[test]
     fn a_stored_record_round_trips_through_its_file() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().expect("a temp dir");
         let path = dir.path().join("clients/test-app.json");
         write_stored(&path, &stored("TOK", &["settings", "test_events"])).expect("written");
@@ -459,8 +457,13 @@ mod tests {
         let read = read_stored(&path).expect("read back");
         assert_eq!(read.token, "TOK");
         assert!(read.covers(&["settings", "test_events"]));
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        // Windows has no modes: the file takes its folder's ACL.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         delete_stored(&path).expect("deleted");
         assert!(read_stored(&path).is_none());

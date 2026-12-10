@@ -98,3 +98,40 @@ jobs:
 
       - name: Run tests
         run: just test
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # install-action unpacks `just` with unzip, which the Windows runner
+      # image no longer ships.
+      - name: Install unzip
+        run: choco install unzip --no-progress -y
+
+      - uses: taiki-e/install-action@v2.90.11
+        with:
+          tool: just
+
+      # No system dependencies to install: the Win32 APIs behind the named
+      # pipe and the job object ship with the OS.
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # The daemon serves a named pipe here instead of a Unix socket, names
+      # its client another way, and runs backends in a job object, so clippy
+      # and the tests run here too.
+      - name: Run clippy
+        run: just check
+
+      - name: Run tests
+        run: just test

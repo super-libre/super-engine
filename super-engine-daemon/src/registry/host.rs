@@ -239,6 +239,11 @@ fn target_triple() -> &'static str {
     "x86_64-apple-darwin"
 }
 
+#[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+fn target_triple() -> &'static str {
+    "x86_64-pc-windows-msvc"
+}
+
 /// CUDA properties come from `gpu-probe`, which owns the single process-wide
 /// NVML handle. Initializing NVML per call leaks a file descriptor each time,
 /// so this must not open its own — that is why the daemon has no direct

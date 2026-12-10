@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! The daemon's listeners: its Unix socket, and the loopback TCP port a
-//! browser can reach.
+//! The daemon's listeners: its Unix socket (a named pipe on Windows), and the
+//! loopback TCP port a browser can reach.
 //!
 //! Every connection is admitted here before the daemon's router sees it. A
-//! caller on the Unix socket is named by the kernel (`SO_PEERCRED`); a caller
+//! caller on the Unix socket is named by the kernel (`SO_PEERCRED`), and one
+//! on the Windows pipe by the system (see [`crate::win::pipe`]); a caller
 //! on TCP stays anonymous until a gate names it: the origin gate
 //! ([`require_allowed_origin`](crate::auth::middleware::require_allowed_origin))
 //! checks a page's `Origin` against the user's allowlist, and the assistant
@@ -21,7 +22,8 @@ use axum::http::StatusCode;
 use log::{info, warn};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::net::UnixListener;
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
 
 /// Where a daemon serves, and what it serves there.
@@ -47,6 +49,7 @@ pub struct Listeners {
 /// # Errors
 /// Returns an error if directory creation, stale-file removal, socket
 /// bind, or permission setting fails.
+#[cfg(unix)]
 async fn bind_listener(instance: &InstanceLock) -> Result<UnixListener> {
     let socket_path = instance.socket_path();
     if let Some(parent) = socket_path.parent() {
@@ -72,6 +75,51 @@ async fn bind_listener(instance: &InstanceLock) -> Result<UnixListener> {
     }
 
     Ok(listener)
+}
+
+/// Windows: create the named pipe the socket path names (see
+/// [`PipeListener::bind`](crate::win::pipe::PipeListener::bind)). Nothing is
+/// left on disk to clean up: the lock file beside the path is all there is.
+///
+/// # Errors
+/// Returns an error if the pipe cannot be created, which is what a pipe of
+/// that name that another process holds gives.
+#[cfg(windows)]
+#[expect(clippy::unused_async, reason = "shares a signature with the Unix arm")]
+async fn bind_listener(instance: &InstanceLock) -> Result<crate::win::pipe::PipeListener> {
+    let listener = crate::win::pipe::PipeListener::bind(instance.socket_path())
+        .context("Failed to create the http named pipe")?;
+    info!("HTTP daemon listening on named pipe: {}", listener.name());
+    Ok(listener)
+}
+
+/// Accept the next caller on the Unix socket, with the credentials the
+/// kernel gives for it.
+#[cfg(unix)]
+async fn accept_local(listener: &mut UnixListener) -> std::io::Result<(UnixStream, PeerInfo)> {
+    let (stream, _addr) = listener.accept().await?;
+    let peer_cred = stream.peer_cred().ok();
+    // An out-of-range pid becomes `None` (not `0`) so it fails closed
+    // in `resolve_peer_identity` rather than resolving `/proc/0/exe`
+    // (audit 2 Tier 3 #9).
+    let resolved_process_id = peer_cred
+        .as_ref()
+        .and_then(tokio::net::unix::UCred::pid)
+        .and_then(|p| u32::try_from(p).ok());
+    let resolved_user_id = peer_cred.as_ref().map(tokio::net::unix::UCred::uid);
+    Ok((
+        stream,
+        PeerInfo::unix(resolved_process_id, resolved_user_id),
+    ))
+}
+
+/// Accept the next caller on the named pipe, with what the system says
+/// about it.
+#[cfg(windows)]
+async fn accept_local(
+    listener: &mut crate::win::pipe::PipeListener,
+) -> std::io::Result<(tokio::net::windows::named_pipe::NamedPipeServer, PeerInfo)> {
+    listener.accept().await
 }
 
 /// Build the router, bind the listeners, and serve until `shutdown_tx`
@@ -123,12 +171,13 @@ where
 
     let instance = listeners.instance;
     let socket_path = instance.socket_path().to_path_buf();
-    let listener = bind_listener(&instance).await?;
+    let mut listener = bind_listener(&instance).await?;
 
     info!("HTTP daemon listening on socket: {}", socket_path.display());
 
     let tcp_listener = bind_tcp_listener(listeners.tcp, &listeners.allowed_origins).await;
 
+    #[cfg(unix)]
     let cleanup_path = socket_path.clone();
     let handle = tokio::spawn(async move {
         let mut shutdown_rx = shutdown_tx.subscribe();
@@ -139,24 +188,14 @@ where
                 // with no TCP listener behaves exactly as it did before there
                 // was one.
                 tokio::select! {
-                    accepted = listener.accept() => {
-                        let stream = match accepted {
-                            Ok((stream, _addr)) => stream,
+                    accepted = accept_local(&mut listener) => {
+                        let (stream, peer) = match accepted {
+                            Ok(connection) => connection,
                             Err(e) => {
                                 warn!("http accept failed: {e}");
                                 continue;
                             }
                         };
-                        let peer_cred = stream.peer_cred().ok();
-                        // An out-of-range pid becomes `None` (not `0`) so it fails closed
-                        // in `resolve_peer_identity` rather than resolving `/proc/0/exe`
-                        // (audit 2 Tier 3 #9).
-                        let resolved_process_id = peer_cred
-                            .as_ref()
-                            .and_then(tokio::net::unix::UCred::pid)
-                            .and_then(|p| u32::try_from(p).ok());
-                        let resolved_user_id = peer_cred.as_ref().map(tokio::net::unix::UCred::uid);
-                        let peer = PeerInfo::unix(resolved_process_id, resolved_user_id);
                         serve_connection(stream, peer, &app, &resource_manager).await;
                     }
                     accepted = accept_tcp(tcp_listener.as_ref()) => {
@@ -183,6 +222,8 @@ where
             }
             () = server_loop => {}
         }
+        // A pipe leaves no file behind.
+        #[cfg(unix)]
         if cleanup_path.exists() {
             let _ = tokio::fs::remove_file(&cleanup_path).await;
         }

@@ -1497,14 +1497,24 @@ mod guard_tests {
         }
     }
 
+    /// The product's own app, written into `dir` as a build of it is named
+    /// there: executable on Unix, `.exe` on Windows.
+    fn official_client(dir: &std::path::Path) -> std::path::PathBuf {
+        let app = dir.join(format!("super-test-app{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&app, b"\x7fELF").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        app
+    }
+
     /// The product's own client, installed beside the daemon, gets through.
     #[tokio::test]
     async fn an_official_client_reaches_an_official_route() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
-        let app = dir.path().join("super-test-app");
-        std::fs::write(&app, b"\x7fELF").unwrap();
-        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let app = official_client(dir.path());
         let auth = Auth::for_tests_with_official_dir(dir.path());
 
         let (status, body) = call(
@@ -1521,11 +1531,8 @@ mod guard_tests {
     /// path, a page, an assistant, and a request no scope guard checked.
     #[tokio::test]
     async fn any_other_caller_is_refused_an_official_route() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
-        let app = dir.path().join("super-test-app");
-        std::fs::write(&app, b"\x7fELF").unwrap();
-        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let app = official_client(dir.path());
         let auth = Auth::for_tests_with_official_dir(dir.path());
 
         for grantee in [

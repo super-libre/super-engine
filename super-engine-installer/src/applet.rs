@@ -61,7 +61,9 @@ fn version_from_output(output: &str) -> Option<String> {
     parse_version(word).map(|_| word.to_string())
 }
 
-#[cfg(test)]
+// Unix only: these write executables with modes and run shell scripts, for
+// the Linux and macOS install this installer lays out.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::test_dir::TestDir;

@@ -111,6 +111,21 @@
     }
     wasmtime-wasi-http = { version = "48.0.8", optional = true }
 
+# Windows: the named pipe's ACL, who is on its other end, and the
+# AppContainer and job a backend runs in (src/win).
+[target.'cfg(windows)'.dependencies]
+    windows-sys = { version = "0.61", features = [
+        "Win32_Foundation",
+        "Win32_Security",
+        "Win32_Security_Authorization",
+        "Win32_Security_Isolation",
+        "Win32_Storage_FileSystem",
+        "Win32_System_JobObjects",
+        "Win32_System_Pipes",
+        "Win32_System_StationsAndDesktops",
+        "Win32_System_Threading",
+    ] }
+
 [features]
     # The tones a daemon plays as audio cues. Needs an audio output library.
     beeper = ["dep:cpal"]
@@ -139,6 +154,14 @@
     tempfile = "3.27.0"
     # `ServiceExt::oneshot`, to run a guard as a router would.
     tower = { version = "0.5", features = ["util"] }
+
+# The test runs its own executable as a subprocess backend, in the Windows
+# sandbox. A test harness would run every test in that child too, so the test
+# has a `main` of its own.
+[[test]]
+    name = "windows_sandbox"
+    harness = false
+    required-features = ["subprocess"]
 
 [lints]
     workspace = true

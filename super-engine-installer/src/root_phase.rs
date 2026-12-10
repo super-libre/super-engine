@@ -3,6 +3,7 @@
 //! verbatim. Runs under `pkexec`, which strips the environment — this module
 //! must never read `$HOME`, other env vars, or the network.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -230,12 +231,7 @@ pub fn apply_manifest(
                     tmp_path.display()
                 ))
             })
-            .and_then(|_| {
-                std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(entry.mode))
-                    .map_err(|e| {
-                        InstallError::InstallFailed(format!("chmod {}: {e}", tmp_path.display()))
-                    })
-            })
+            .and_then(|_| set_mode(&tmp_path, entry.mode))
             .and_then(|()| {
                 std::fs::rename(&tmp_path, &entry.dest).map_err(|e| {
                     InstallError::InstallFailed(format!(
@@ -390,7 +386,26 @@ pub fn run(manifest_path: &Path) -> u8 {
     0
 }
 
-#[cfg(test)]
+/// `chmod` the staged file to the mode its entry names.
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) -> Result<(), InstallError> {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .map_err(|e| InstallError::InstallFailed(format!("chmod {}: {e}", path.display())))
+}
+
+/// Windows has no modes: the file takes the ACL of the folder it lands in.
+#[cfg(windows)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "shares a signature with the Unix arm"
+)]
+fn set_mode(_path: &Path, _mode: u32) -> Result<(), InstallError> {
+    Ok(())
+}
+
+// Unix only: these write executables with modes and run shell scripts, for
+// the Linux and macOS install this installer lays out.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::stage::ManifestEntry;

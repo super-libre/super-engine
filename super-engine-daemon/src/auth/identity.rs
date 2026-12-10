@@ -246,6 +246,57 @@ fn peer_exe_path(pid: u32, context: &str) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf)))
 }
 
+/// See the Linux [`peer_sandbox_app_id`]. Always `Ok(None)` on Windows.
+///
+/// As on macOS, Windows gives every process one view of the filesystem, so
+/// a peer's path means here what it means there. An app packaged with MSIX
+/// or run in an `AppContainer` would be the counterpart of a flatpak, and
+/// the daemon does not recognize one yet: it is named by its path, like any
+/// other program.
+#[cfg(windows)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "signature is shared with the Linux arm, which genuinely fails"
+)]
+fn peer_sandbox_app_id(_pid: u32, _context: &str) -> Result<Option<String>, ()> {
+    Ok(None)
+}
+
+/// See the Linux [`peer_exe_path`]. Windows reports the path from the
+/// process itself (`QueryFullProcessImageNameW`), which the peer does not get
+/// a say in either.
+///
+/// The exe-change revocation holds here too, by another route: Windows
+/// refuses to delete or overwrite a running executable, so replacing one
+/// means renaming it away first, and the path then reads as the new name.
+/// See [`crate::win::process_exe`].
+///
+/// `None` when the process has exited, or when Windows denies the daemon
+/// access to it. That is what an elevated client gets from a daemon that is
+/// not elevated, and the log says so.
+#[cfg(windows)]
+fn peer_exe_path(pid: u32, context: &str) -> Option<PathBuf> {
+    match crate::win::process_exe(pid) {
+        Ok(path) => Some(path),
+        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+            log::warn!(
+                "{context}: Windows denies access to peer pid {pid}, so the daemon cannot tell \
+                 which program it is. A program run as administrator gets this from a daemon \
+                 that is not. Run it without administrator rights."
+            );
+            None
+        }
+        Err(e) => {
+            log::warn!("{context}: cannot read the executable of peer pid {pid}: {e}");
+            None
+        }
+    }
+}
+
+/// `ERROR_ACCESS_DENIED`.
+#[cfg(windows)]
+const ERROR_ACCESS_DENIED: i32 = 5;
+
 /// Resolve who is calling from the [`PeerInfo`] the accept loop attached.
 /// Returns `None` when the peer can't be identified — a missing
 /// `PeerInfo`/pid (`SO_PEERCRED` unsupported, peer process gone), a

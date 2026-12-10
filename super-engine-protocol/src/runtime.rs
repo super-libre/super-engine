@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Secure path helpers: socket-path construction under the per-user runtime
 //! directory — `$XDG_RUNTIME_DIR/<short name>/` on Linux, the Darwin
-//! per-user temp directory's `<short name>/` on macOS.
+//! per-user temp directory's `<short name>/` on macOS, and
+//! `%LOCALAPPDATA%\<short name>\` on Windows.
 
 use crate::product::ProductSpec;
 
@@ -14,6 +15,11 @@ pub const SUN_PATH_MAX: usize = 108;
 /// See [`SUN_PATH_MAX`].
 #[cfg(target_os = "macos")]
 pub const SUN_PATH_MAX: usize = 104;
+/// See [`SUN_PATH_MAX`]. Windows serves a named pipe, not a socket, and the
+/// pipe's name may be up to 256 characters. A backend's instance key is still
+/// budgeted against its path, and Linux's budget fits in a pipe name.
+#[cfg(windows)]
+pub const SUN_PATH_MAX: usize = 108;
 
 /// Directory prefixes a runtime path is allowed to resolve under.
 ///
@@ -74,6 +80,29 @@ fn runtime_dir_hint() -> String {
     darwin_user_temp_dir().unwrap_or_else(|| "/tmp".to_string())
 }
 
+/// See [`runtime_dir_hint`].
+///
+/// Windows: `%LOCALAPPDATA%`, the user's own local application data folder,
+/// which only that user, `SYSTEM` and administrators can open.
+/// `$XDG_RUNTIME_DIR` is honored when set, as on macOS, for the daemon's own
+/// tests; [`is_allowed`] still requires it to be under `%LOCALAPPDATA%`.
+#[cfg(windows)]
+fn runtime_dir_hint() -> String {
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
+        && !xdg.is_empty()
+    {
+        return xdg;
+    }
+    local_app_data().map_or_else(String::new, |dir| dir.to_string_lossy().into_owned())
+}
+
+/// `%LOCALAPPDATA%`, as the shell knows it (`FOLDERID_LocalAppData`), not as
+/// the environment variable says.
+#[cfg(windows)]
+fn local_app_data() -> Option<std::path::PathBuf> {
+    dirs::data_local_dir()
+}
+
 /// `confstr(_CS_DARWIN_USER_TEMP_DIR)` — the per-user temp directory, e.g.
 /// `/var/folders/xt/<hash>/T/`, with its trailing slash trimmed.
 ///
@@ -121,7 +150,7 @@ fn darwin_user_temp_dir() -> Option<String> {
 /// SSRF/traversal guards with a hand-rolled runtime-dir join.
 #[must_use]
 pub fn secure_runtime_path(product: &ProductSpec, relative: &str) -> std::path::PathBuf {
-    let fallback = || std::path::PathBuf::from(format!("/tmp/{}/{relative}", product.short_name));
+    let fallback = || fallback_path(product, relative);
     let runtime_dir = runtime_dir_hint();
 
     if runtime_dir.is_empty() || runtime_dir.len() > 256 {
@@ -145,17 +174,51 @@ pub fn secure_runtime_path(product: &ProductSpec, relative: &str) -> std::path::
             log::warn!("Canonical runtime path {relative} outside allowed directories, fallback");
             return fallback();
         }
-        canonical
+        plain_path(canonical)
     } else {
         path
     }
 }
 
+/// Where [`secure_runtime_path`] puts `relative` when the runtime dir is
+/// unusable: `/tmp/<short name>/<relative>`.
+#[cfg(unix)]
+fn fallback_path(product: &ProductSpec, relative: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("/tmp/{}/{relative}", product.short_name))
+}
+
+/// See the Unix [`fallback_path`]. Windows has no `/tmp`: the user's temp
+/// folder, `%TEMP%\<short name>\<relative>`.
+#[cfg(windows)]
+fn fallback_path(product: &ProductSpec, relative: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(product.short_name).join(relative)
+}
+
 /// Whether `path` sits under one of [`ALLOWED_PREFIXES`].
+#[cfg(unix)]
 fn is_allowed(path: &str) -> bool {
     ALLOWED_PREFIXES
         .iter()
         .any(|prefix| path.starts_with(prefix))
+}
+
+/// Whether `path` sits under `%LOCALAPPDATA%`, the Windows counterpart of
+/// [`ALLOWED_PREFIXES`]: a folder of the user's own, which no other user can
+/// create anything in.
+///
+/// Windows paths compare without case, and a canonical one is spelled
+/// `\\?\C:\...`, so both sides drop that prefix and are lowercased first.
+#[cfg(windows)]
+fn is_allowed(path: &str) -> bool {
+    fn comparable(path: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(
+            path.strip_prefix(VERBATIM_PREFIX)
+                .unwrap_or(path)
+                .to_lowercase(),
+        )
+    }
+    local_app_data()
+        .is_some_and(|root| comparable(path).starts_with(comparable(&root.to_string_lossy())))
 }
 
 /// Get the path of the product's HTTP-protocol Unix socket
@@ -179,6 +242,71 @@ pub fn get_http_socket_path(product: &ProductSpec) -> std::path::PathBuf {
     secure_runtime_path(product, &product.socket_file())
 }
 
+/// The named pipe a daemon serves for the socket `path` on Windows:
+/// `\\.\pipe\` and the path, lowercased, with its separators and drive
+/// colon as `_`.
+///
+/// Windows has no Unix sockets for tokio to serve, so the daemon serves a
+/// named pipe instead. Everything else still names the endpoint by its path:
+/// the lock file beside it, `<PREFIX>_HTTP_SOCKET`, the log. The daemon and
+/// every client derive the pipe's name from that path here, so they agree on
+/// it as they agree on the path. The path is in the user's own
+/// `%LOCALAPPDATA%`, so the name is per user too. What keeps other users off
+/// the pipe is its ACL, not its name.
+///
+/// A pure function of the path's text, the same on every platform, so it is
+/// tested everywhere.
+#[must_use]
+pub fn pipe_name(path: &std::path::Path) -> String {
+    let path = path.to_string_lossy();
+    let flat: String = path
+        .strip_prefix(VERBATIM_PREFIX)
+        .unwrap_or(&path)
+        .chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' => '_',
+            c => c.to_ascii_lowercase(),
+        })
+        .collect();
+    format!(r"\\.\pipe\{flat}")
+}
+
+/// The prefix Windows spells a canonical path with: `\\?\C:\...`.
+const VERBATIM_PREFIX: &str = r"\\?\";
+
+/// `path` without the `\\?\` prefix Windows gives a canonical path, when
+/// the rest is an ordinary drive path that does not need it. Unchanged on
+/// Unix.
+///
+/// The daemon canonicalizes the folders it hands a backend, and on Windows
+/// that spells them `\\?\C:\...`. Rust opens such a path, but C code a
+/// backend links may not: espeak-ng's `fopen` is one that cannot. A path the
+/// prefix is needed for (a UNC path, or one over `MAX_PATH`) keeps it.
+#[must_use]
+pub fn plain_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    #[cfg(windows)]
+    if let Some(plain) = path.to_str().and_then(strip_verbatim_drive) {
+        return std::path::PathBuf::from(plain);
+    }
+    path
+}
+
+/// `path` after its `\\?\` prefix, when what follows is a drive path
+/// (`C:\...`) short enough to need no prefix: under `MAX_PATH`, 260.
+///
+/// A pure function of the text, so it is tested on every platform.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn strip_verbatim_drive(path: &str) -> Option<&str> {
+    /// `MAX_PATH`: the longest path, terminator included, that Windows opens
+    /// without the prefix.
+    const MAX_PATH: usize = 260;
+    let rest = path.strip_prefix(VERBATIM_PREFIX)?;
+    let bytes = rest.as_bytes();
+    let drive =
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    (drive && rest.encode_utf16().count() < MAX_PATH).then_some(rest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,35 +314,53 @@ mod tests {
 
     /// A runtime dir this platform accepts, used as the "honored" case below.
     #[cfg(target_os = "linux")]
-    const GOOD_RUNTIME_DIR: &str = "/run/user/1000";
+    fn good_runtime_dir() -> String {
+        "/run/user/1000".to_string()
+    }
     #[cfg(target_os = "macos")]
-    const GOOD_RUNTIME_DIR: &str = "/tmp/super-engine-test-runtime";
+    fn good_runtime_dir() -> String {
+        "/tmp/super-engine-test-runtime".to_string()
+    }
+    #[cfg(windows)]
+    fn good_runtime_dir() -> String {
+        local_app_data()
+            .expect("%LOCALAPPDATA%")
+            .join("super-engine-test-runtime")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// A runtime dir this platform refuses, though it exists.
+    #[cfg(unix)]
+    const OUTSIDE_RUNTIME_DIR: &str = "/etc/passwd";
+    #[cfg(windows)]
+    const OUTSIDE_RUNTIME_DIR: &str = r"C:\Windows\System32";
 
     #[test]
     fn secure_runtime_path_guards_runtime_dir() {
         // A runtime dir on the allowlist is honored.
         unsafe {
-            std::env::set_var("XDG_RUNTIME_DIR", GOOD_RUNTIME_DIR);
+            std::env::set_var("XDG_RUNTIME_DIR", good_runtime_dir());
         }
         let path = secure_runtime_path(&TEST, "super-test-http.sock");
         assert!(path.to_string_lossy().contains("super-test-http.sock"));
 
-        // Path traversal falls back to /tmp/test/.
+        // Path traversal falls back to /tmp/test/ (%TEMP%\test\ on Windows).
         unsafe {
             std::env::set_var("XDG_RUNTIME_DIR", "../../../etc");
         }
         assert_eq!(
             secure_runtime_path(&TEST, "super-test-http.sock"),
-            std::path::PathBuf::from("/tmp/test/super-test-http.sock")
+            fallback_path(&TEST, "super-test-http.sock")
         );
 
         // Directory outside the whitelist falls back.
         unsafe {
-            std::env::set_var("XDG_RUNTIME_DIR", "/etc/passwd");
+            std::env::set_var("XDG_RUNTIME_DIR", OUTSIDE_RUNTIME_DIR);
         }
         assert_eq!(
             secure_runtime_path(&TEST, "super-test-http.sock"),
-            std::path::PathBuf::from("/tmp/test/super-test-http.sock")
+            fallback_path(&TEST, "super-test-http.sock")
         );
 
         // Over-long dir falls back.
@@ -224,7 +370,7 @@ mod tests {
         }
         assert_eq!(
             secure_runtime_path(&TEST, "super-test-http.sock"),
-            std::path::PathBuf::from("/tmp/test/super-test-http.sock")
+            fallback_path(&TEST, "super-test-http.sock")
         );
 
         // With no override at all, the platform default must still land
@@ -246,7 +392,7 @@ mod tests {
             is_allowed(&rendered),
             "default runtime path {rendered} is not under an allowed prefix"
         );
-        assert!(rendered.ends_with("test/super-test-http.sock"));
+        assert!(path.ends_with("test/super-test-http.sock"), "{rendered}");
 
         // And it has to fit in `sun_path`. The default is the longest path
         // that is not caller-influenced, so if it does not fit, nothing will.
@@ -314,5 +460,70 @@ mod tests {
             "{}",
             other.display()
         );
+    }
+
+    /// Both ends derive the pipe from the path, so the name must depend on
+    /// the path alone, and spell a valid pipe name: no `\\` after the
+    /// `\\.\pipe\` prefix, and the same for either spelling of one path.
+    #[test]
+    fn a_pipe_is_named_after_its_socket_path() {
+        let path = std::path::Path::new(r"C:\Users\Ana\AppData\Local\voice\super-voice-http.sock");
+        let name = pipe_name(path);
+        assert_eq!(
+            name,
+            r"\\.\pipe\c__users_ana_appdata_local_voice_super-voice-http.sock"
+        );
+        assert!(!name[r"\\.\pipe\".len()..].contains('\\'), "{name}");
+        // The canonical spelling and a different case name the same pipe.
+        let verbatim =
+            std::path::Path::new(r"\\?\c:\users\ana\appdata\local\VOICE\super-voice-http.sock");
+        assert_eq!(pipe_name(verbatim), name);
+        // Forward slashes, as a test or an override may write them.
+        let forward =
+            std::path::Path::new("C:/Users/Ana/AppData/Local/voice/super-voice-http.sock");
+        assert_eq!(pipe_name(forward), name);
+    }
+
+    /// Two products, or a backend and its daemon, never share a pipe.
+    #[test]
+    fn different_paths_name_different_pipes() {
+        let daemon = pipe_name(std::path::Path::new(r"C:\x\voice\super-voice-http.sock"));
+        let backend = pipe_name(std::path::Path::new(
+            r"C:\x\voice\backends\whisper-tiny.sock",
+        ));
+        let other = pipe_name(std::path::Path::new(r"C:\x\other\super-other-http.sock"));
+        assert_ne!(daemon, backend);
+        assert_ne!(daemon, other);
+    }
+
+    /// A backend is handed its folders as plain drive paths, and a path that
+    /// needs the prefix keeps it.
+    #[test]
+    fn a_verbatim_drive_path_loses_its_prefix() {
+        assert_eq!(
+            strip_verbatim_drive(r"\\?\C:\Users\Ana\AppData\Local\voice\backends"),
+            Some(r"C:\Users\Ana\AppData\Local\voice\backends")
+        );
+        // Already plain: nothing to strip.
+        assert_eq!(strip_verbatim_drive(r"C:\Users\Ana"), None);
+        // A share is not a drive path.
+        assert_eq!(strip_verbatim_drive(r"\\?\UNC\server\share\x"), None);
+        // A path too long to open without the prefix keeps it.
+        let long = format!(r"\\?\C:\{}", "x".repeat(300));
+        assert_eq!(strip_verbatim_drive(&long), None);
+    }
+
+    /// `plain_path` is the identity on Unix, and strips on Windows.
+    #[test]
+    fn plain_path_strips_only_on_windows() {
+        let verbatim = std::path::PathBuf::from(r"\\?\C:\x\backends");
+        let expected = if cfg!(windows) {
+            std::path::PathBuf::from(r"C:\x\backends")
+        } else {
+            verbatim.clone()
+        };
+        assert_eq!(plain_path(verbatim), expected);
+        let unix = std::path::PathBuf::from("/run/user/1000/test/backends");
+        assert_eq!(plain_path(unix.clone()), unix);
     }
 }

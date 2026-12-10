@@ -317,7 +317,6 @@ mod tests {
     use crate::auth::identity::PeerIdentity;
     use crate::auth::tokens::TokenMeta;
     use std::collections::{BTreeMap, HashMap};
-    use std::os::unix::fs::PermissionsExt;
 
     fn token(grantee: PeerIdentity) -> TokenMeta {
         let now = chrono::Utc::now();
@@ -458,8 +457,12 @@ mod tests {
         assert!(path.exists(), "the file parsed, so it was not set aside");
     }
 
+    /// Unix only: Windows has no modes, and the file takes the ACL of the
+    /// user's own profile folder it is in.
+    #[cfg(unix)]
     #[test]
     fn the_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE_NAME);
         Secrets::at(path.clone())

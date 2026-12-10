@@ -4,6 +4,11 @@
 //! This test signals its own process, so it has a binary to itself: were the
 //! handlers missing, the default disposition would kill the process and fail
 //! the run loudly rather than pass.
+//!
+//! Unix only: Windows stops a daemon with console events, not signals, and a
+//! test cannot raise one in its own process without sharing a console with
+//! the runner.
+#![cfg(unix)]
 
 use std::time::Duration;
 

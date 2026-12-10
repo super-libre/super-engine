@@ -567,7 +567,9 @@ pub async fn run(
     Ok(())
 }
 
-#[cfg(test)]
+// Unix only: these lay out, and run, the Linux and macOS install this
+// installer writes: `/usr/local` paths, modes and shell commands.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

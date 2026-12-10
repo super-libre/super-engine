@@ -280,7 +280,7 @@ fn every_cache_lands_in_the_granted_directory() {
     }
     assert_eq!(
         get("CUDA_CACHE_PATH"),
-        Some("/cache/super-test/backends/app-super-test-big/nv"),
+        Some(cache.join("nv").display().to_string().as_str()),
         "{env:?}"
     );
     // Bounded, so a few installed backends cannot each inherit the driver's
@@ -311,7 +311,7 @@ fn the_backend_reads_its_paths_from_the_products_variables() {
     );
     assert!(env.contains(&(
         "SUPER_TEST_BACKEND_SOCKET".to_string(),
-        "/sock/m.sock".to_string()
+        socket_env(Path::new("/sock/m.sock"))
     )));
     assert!(env.contains(&("SUPER_TEST_BACKEND_DIR".to_string(), "/data/b".to_string())));
 }
@@ -333,8 +333,9 @@ fn a_backend_built_for_a_former_product_finds_its_names() {
     );
     let prefixes = std::iter::once(TEST.env_prefix).chain(TEST.former_env_prefixes.iter().copied());
     for prefix in prefixes {
+        let socket = socket_env(Path::new("/sock/m.sock"));
         for (name, value) in [
-            ("BACKEND_SOCKET", "/sock/m.sock"),
+            ("BACKEND_SOCKET", socket.as_str()),
             ("BACKEND_DIR", "/data/b"),
             ("BACKEND_CACHE_DIR", "/cache/b"),
         ] {
@@ -470,4 +471,17 @@ fn a_request_can_replace_a_context_header_for_itself() {
     // A request naming none of them gets the instance's, as before.
     let plain = vec![pair("content-type", "application/json")];
     assert_eq!(request_headers(&plain, &context).count(), 3);
+}
+
+/// A backend serves the socket path on Unix, and on Windows the pipe that
+/// path names, so that is what it is told.
+#[test]
+fn the_backend_is_told_the_socket_it_serves() {
+    let socket = Path::new("/run/user/1000/test/backends/m.sock");
+    let expected = if cfg!(windows) {
+        super_engine_protocol::runtime::pipe_name(socket)
+    } else {
+        socket.display().to_string()
+    };
+    assert_eq!(socket_env(socket), expected);
 }

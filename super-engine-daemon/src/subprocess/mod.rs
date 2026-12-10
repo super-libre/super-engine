@@ -2,7 +2,8 @@
 //! Backends shipped as sandboxed native subprocesses (feature `subprocess`).
 //!
 //! [`SubprocessBackend`] spawns a backend's binary into a sandbox, waits for
-//! it to answer on its pathname Unix socket, has it load one model, and then
+//! it to answer on its pathname Unix socket (the named pipe that path names,
+//! on Windows), has it load one model, and then
 //! carries the product's `/v1` requests to it. What those requests are — a
 //! transcription, a synthesis — is the product's. This module knows only the
 //! part of the contract every product shares: `/v1/ping`, `/v1/prepare`,
@@ -13,9 +14,12 @@
 //!
 //! The sandbox is the one genuinely per-platform part: a hardened
 //! `systemd-run --user` transient unit on Linux (`systemd`), a `sandbox-exec`
-//! profile on macOS (`sandbox_exec`). Both expose the same handle — spawn,
-//! label, logs, stop — so everything else here is the same code on both.
-//! Their module docs set out what each confines, and where macOS is weaker.
+//! profile on macOS (`sandbox_exec`), and an `AppContainer` in a job object on
+//! Windows (`job`). Each exposes the same handle — spawn, label, logs, stop —
+//! so everything else here is the same code on all three. Their module docs
+//! set out what each confines, and where each is weaker or stricter than the
+//! others. A backend whose sandbox cannot be set up does not start: there is
+//! no unsandboxed fallback on any platform.
 //!
 //! Everything named after the product — the unit names, the environment the
 //! backend reads, the directories — comes from the [`ProductSpec`] passed in.
@@ -34,19 +38,26 @@ use log::{info, warn};
 use super_engine_protocol::ProductSpec;
 use super_engine_protocol::models::load_progress::LoadProgress;
 use super_engine_spec::manifest::Device;
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
+#[cfg(windows)]
+mod job;
 #[cfg(target_os = "macos")]
 mod sandbox_exec;
 #[cfg(target_os = "linux")]
 mod systemd;
 
 /// The platform's handle to a running, sandboxed backend.
+#[cfg(windows)]
+use job::Jobbed as Supervisor;
 #[cfg(target_os = "macos")]
 use sandbox_exec::Sandboxed as Supervisor;
 #[cfg(target_os = "linux")]
 use systemd::Unit as Supervisor;
 
+#[cfg(windows)]
+use job::spawn_sandboxed;
 #[cfg(target_os = "macos")]
 use sandbox_exec::spawn_sandboxed;
 #[cfg(target_os = "linux")]
@@ -191,10 +202,17 @@ trait Supervise: Send + Sync {
     /// Stop the backend, awaiting its exit. Dropping the handle stops it too,
     /// blocking.
     fn stop(&mut self) -> BoxFuture<'_, ()>;
+    /// Whether process `pid` may serve the backend's pipe: the backend, one
+    /// it started, or the daemon, which made the first instance. Windows asks
+    /// it of each connection, since another program of this user could make
+    /// an instance of the pipe too; a Unix socket sits in a folder only this
+    /// user can write.
+    #[cfg(windows)]
+    fn runs(&self, pid: u32) -> bool;
 }
 
 /// The platform's sandbox: a `systemd --user` unit on Linux, `sandbox-exec`
-/// on macOS.
+/// on macOS, an `AppContainer` in a job object on Windows.
 struct Platform;
 
 impl Spawn for Platform {
@@ -218,6 +236,11 @@ impl Supervise for Supervisor {
     fn stop(&mut self) -> BoxFuture<'_, ()> {
         Box::pin(Supervisor::stop(self))
     }
+
+    #[cfg(windows)]
+    fn runs(&self, pid: u32) -> bool {
+        Supervisor::runs(self, pid)
+    }
 }
 
 /// Everything a platform spawner needs to start one backend instance.
@@ -233,9 +256,11 @@ struct Sandbox<'a> {
     /// Writable and durable: see [`backend_cache_dir`].
     cache_dir: &'a Path,
     socket: &'a Path,
-    /// Unread on macOS, where there are no GPU device nodes to withhold; see
-    /// `sandbox_exec::spawn_sandboxed`.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    /// Unread on macOS, where there are no GPU device nodes to withhold (see
+    /// `sandbox_exec::spawn_sandboxed`), and on Windows, where the container
+    /// is granted nothing per device: what a GPU runtime needs there is yet
+    /// to be tried on GPU hardware.
+    #[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
     devices: &'a [Device],
 }
 
@@ -352,8 +377,11 @@ impl SubprocessBackend {
         // reached through a symlink on macOS (`/var` -> `/private/var`), and
         // the eight bytes that adds are eight bytes of the `sun_path` budget
         // below — budgeting against the pre-canonical spelling would mint a
-        // name the kernel then refuses to bind.
-        let socket_dir = std::fs::canonicalize(&socket_dir).unwrap_or(socket_dir);
+        // name the kernel then refuses to bind. On Windows the resolved path
+        // is spelled `\\?\C:\...`, which C code a backend links may not
+        // open, so it is handed over plain.
+        let socket_dir = std::fs::canonicalize(&socket_dir)
+            .map_or(socket_dir, super_engine_protocol::runtime::plain_path);
 
         let instance = instance_key(backend_dir, model, max_instance_key(&socket_dir)?);
         let socket = socket_dir.join(format!("{instance}.sock"));
@@ -373,7 +401,7 @@ impl SubprocessBackend {
             )
         })?;
 
-        let binary = backend_dir.join(entrypoint);
+        let binary = crate::backends::entrypoint_path(backend_dir, entrypoint);
         anyhow::ensure!(
             binary.exists(),
             "backend binary not found: {}",
@@ -394,7 +422,8 @@ impl SubprocessBackend {
         // Resolved for the same reason as the socket directory: macOS matches
         // a sandbox profile's paths against the resolved path, and a cache
         // under `/var/folders` is really under `/private/var/folders`.
-        let cache_dir = std::fs::canonicalize(&cache_dir).unwrap_or(cache_dir);
+        let cache_dir = std::fs::canonicalize(&cache_dir)
+            .map_or(cache_dir, super_engine_protocol::runtime::plain_path);
 
         let instance = Instance {
             product,
@@ -699,10 +728,7 @@ impl SubprocessBackend {
         headers: &[(String, String)],
         body: Vec<u8>,
     ) -> Result<(hyper::Response<hyper::body::Incoming>, Connection)> {
-        let socket = &self.instance.socket;
-        let stream = UnixStream::connect(socket)
-            .await
-            .with_context(|| format!("connect {}", socket.display()))?;
+        let stream = self.connect().await?;
         let io = TokioIo::new(stream);
         let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
         // The connection task must keep running while the body streams — the
@@ -723,6 +749,35 @@ impl SubprocessBackend {
 
         let resp = sender.send_request(req).await?;
         Ok((resp, connection))
+    }
+
+    /// Open a connection to the backend's socket.
+    #[cfg(unix)]
+    async fn connect(&self) -> Result<UnixStream> {
+        let socket = &self.instance.socket;
+        UnixStream::connect(socket)
+            .await
+            .with_context(|| format!("connect {}", socket.display()))
+    }
+
+    /// Open a connection to the backend's named pipe, once it is shown to be
+    /// the backend's: the process serving it must be in the backend's job,
+    /// or be this daemon, which made the instance the backend was handed.
+    #[cfg(windows)]
+    async fn connect(&self) -> Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+        let socket = &self.instance.socket;
+        let (pipe, server) = crate::win::pipe::connect_backend(socket)
+            .await
+            .with_context(|| format!("connect {}", socket.display()))?;
+        anyhow::ensure!(
+            self.supervisor.runs(server),
+            "the pipe of backend {} is served by process {server}, which the daemon did not \
+             start, so the daemon will not talk to it. Close the program that holds \
+             {}, then load the model again.",
+            self.label(),
+            super_engine_protocol::runtime::pipe_name(socket),
+        );
+        Ok(pipe)
     }
 
     /// Stop the sandboxed backend, awaiting its exit, and remove the socket
@@ -892,8 +947,15 @@ fn load_body(name: &str, provider: Option<&str>, device_pref: &str) -> serde_jso
 /// `std::process::exit` skipping `Drop`). Those backends keep a model
 /// resident — gigabytes of VRAM — and nothing else will reach them. What
 /// "left behind" means, and how one is found again, is per-platform: see
-/// `systemd::cleanup_orphan_units` and `sandbox_exec::sweep_orphans`.
+/// `systemd::cleanup_orphan_units` and `sandbox_exec::sweep_orphans`. Windows
+/// has none: a backend is in a job that ends with the daemon that started it.
+#[cfg_attr(
+    windows,
+    expect(clippy::unused_async, reason = "awaits on Linux and macOS")
+)]
 pub async fn cleanup_orphans(product: &ProductSpec) {
+    #[cfg(windows)]
+    let _ = product;
     #[cfg(target_os = "linux")]
     systemd::cleanup_orphan_units(product).await;
     #[cfg(target_os = "macos")]
@@ -901,6 +963,25 @@ pub async fn cleanup_orphans(product: &ProductSpec) {
         product, "backends",
     ))
     .await;
+}
+
+/// Remove what a backend's sandbox keeps after the backend in the folder
+/// named `dir_name` is uninstalled. Call it once the folder is gone.
+///
+/// Windows keeps the backend's `AppContainer` profile, and this removes it.
+/// Linux and macOS keep nothing: a unit and a profile last only as long as
+/// the backend runs.
+///
+/// # Errors
+/// When there is a profile to remove and it cannot be removed.
+pub fn remove_sandbox(product: &ProductSpec, dir_name: &str) -> std::io::Result<()> {
+    #[cfg(windows)]
+    return job::remove_sandbox(product.slug, dir_name);
+    #[cfg(not(windows))]
+    {
+        let _ = (product, dir_name);
+        Ok(())
+    }
 }
 
 /// Where the NVIDIA driver keeps its PTX-to-SASS translations, relative to the
@@ -949,13 +1030,14 @@ fn backend_env(
     cache_dir: &Path,
 ) -> Vec<(String, String)> {
     let path = |p: &Path| p.display().to_string();
+    let socket_env = socket_env(socket);
     // The contract's three, under the product's own prefix and under each
     // prefix of a product it continues, whose backends read those names.
     let mut env: Vec<(String, String)> = std::iter::once(product.env_prefix)
         .chain(product.former_env_prefixes.iter().copied())
         .flat_map(|prefix| {
             [
-                (format!("{prefix}_BACKEND_SOCKET"), path(socket)),
+                (format!("{prefix}_BACKEND_SOCKET"), socket_env.clone()),
                 (format!("{prefix}_BACKEND_DIR"), path(backend_dir)),
                 (format!("{prefix}_BACKEND_CACHE_DIR"), path(cache_dir)),
             ]
@@ -974,6 +1056,16 @@ fn backend_env(
         ("RUST_LOG".to_string(), "info".to_string()),
     ]);
     env
+}
+
+/// What `<PREFIX>_BACKEND_SOCKET` carries: the socket's path, or on Windows
+/// the name of the pipe that path names, which is what the backend serves.
+fn socket_env(socket: &Path) -> String {
+    if cfg!(windows) {
+        super_engine_protocol::runtime::pipe_name(socket)
+    } else {
+        socket.display().to_string()
+    }
 }
 
 /// The writable, durable cache directory granted to a backend's sandbox.
