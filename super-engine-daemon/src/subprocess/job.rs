@@ -21,6 +21,9 @@
 //!   Nothing else in the user's profile is open to it. That is stricter than
 //!   Linux and macOS, whose backends may read the rest of the filesystem.
 //!   System folders stay readable, as they are to every app container.
+//!   Windows also gives every container a folder of its own,
+//!   `%LOCALAPPDATA%\Packages\<container>\AC`, which `GetTempPath` returns
+//!   inside it; it goes with the container's profile.
 //! - **Its pipe:** the daemon creates it, with an ACL for this user and the
 //!   container, and hands the first instance down. The backend makes the
 //!   next instances of that pipe, and can make no other.
