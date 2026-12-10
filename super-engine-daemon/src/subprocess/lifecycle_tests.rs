@@ -94,6 +94,9 @@ struct Seen {
     posts: parking_lot::Mutex<Vec<Post>>,
     /// The headers of the latest upgrade request to `/v1/echo`.
     upgrade_headers: parking_lot::Mutex<Vec<(String, String)>>,
+    /// What the latest echo session's client closed with: `None` while it has
+    /// not, then `Some(code)`, where the code is `None` for a close without one.
+    echo_closed: parking_lot::Mutex<Option<Option<u16>>>,
     /// The server of the latest start, while it runs.
     running: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -169,11 +172,15 @@ impl Fake {
             })
             .collect();
         let upgraded = hyper::upgrade::on(&mut req);
+        let fake = self.clone();
         tokio::spawn(async move {
             let Ok(upgraded) = upgraded.await else { return };
             let mut ws =
                 WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
             while let Some(Ok(message)) = ws.next().await {
+                if let Message::Close(close) = &message {
+                    *fake.0.echo_closed.lock() = Some(close.as_ref().map(|c| c.code.into()));
+                }
                 let bye = matches!(&message, Message::Text(t) if t.as_str() == "bye");
                 if matches!(message, Message::Text(_) | Message::Binary(_)) {
                     let _ = ws.send(message).await;
@@ -671,5 +678,23 @@ async fn a_refused_upgrade_is_an_error() {
         .err()
         .expect("a 404 is no session");
     assert!(err.to_string().contains("404"), "got: {err}");
+    backend.shutdown().await;
+}
+
+/// A close with no status code on the wire is 1005 to the one who reads it,
+/// but 1005 must never be sent, so the peer gets a close with no code.
+#[tokio::test]
+async fn a_close_without_a_code_is_sent_without_one() {
+    let (_dir, fake, mut backend) = loaded_backend("ws-close-1005").await;
+    let mut socket = backend.websocket("/v1/echo", &[]).await.unwrap();
+    socket
+        .send(WsFrame::Close(crate::realtime::CloseFrame {
+            code: 1005,
+            reason: String::new(),
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(socket.next().await, Some(Ok(WsFrame::Close(_)))));
+    assert_eq!(*fake.0.echo_closed.lock(), Some(None));
     backend.shutdown().await;
 }

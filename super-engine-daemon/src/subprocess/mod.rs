@@ -745,9 +745,9 @@ impl SubprocessBackend {
     }
 
     /// An HTTP/1 connection to the backend, with the task that drives it.
-    /// The task must keep running while a body streams, or after an upgrade
-    /// while the upgraded socket is in use. It serves upgrades, which a plain
-    /// request never asks for.
+    /// The task must keep running while a body streams. It serves upgrades,
+    /// which a plain request never asks for; after one, hyper ends the task
+    /// by handing over the socket.
     async fn dial(
         &self,
     ) -> Result<(
@@ -804,7 +804,12 @@ impl SubprocessBackend {
         let mut resp = sender.send_request(req).await?;
         let status = resp.status();
         if status != hyper::StatusCode::SWITCHING_PROTOCOLS {
-            let body = resp.into_body().collect().await?.to_bytes();
+            // The status says why; a body that cannot be read adds nothing.
+            let body = resp
+                .into_body()
+                .collect()
+                .await
+                .map_or_else(|_| Bytes::new(), http_body_util::Collected::to_bytes);
             bail!(
                 "the backend refused the WebSocket upgrade of {path} with {status}: {}",
                 String::from_utf8_lossy(&body)

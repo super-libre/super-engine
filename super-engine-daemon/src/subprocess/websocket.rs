@@ -24,7 +24,8 @@ pub struct BackendSocket {
     ws: WebSocketStream<Wire>,
     /// Whether the close frame has been yielded; the stream ends after it.
     closed: bool,
-    /// Drives the connection the session runs over.
+    /// Keeps the task that drove the HTTP connection until the upgrade, which
+    /// ends it by handing over the socket, and aborts it when the session drops.
     _connection: Connection,
 }
 
@@ -86,6 +87,8 @@ impl Sink<WsFrame> for BackendSocket {
         let message = match frame {
             WsFrame::Text(text) => Message::text(text),
             WsFrame::Binary(bytes) => Message::binary(bytes),
+            // 1005 stands for "no code" and must never be sent.
+            WsFrame::Close(CloseFrame { code: 1005, .. }) => Message::Close(None),
             WsFrame::Close(close) => Message::Close(Some(WireClose {
                 code: close.code.into(),
                 reason: close.reason.into(),
