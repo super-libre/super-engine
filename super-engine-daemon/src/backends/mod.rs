@@ -49,18 +49,18 @@ fn check_addressable_name(kind: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Where a backend's entrypoint is: `entrypoint` in `backend_dir`.
+/// Where a backend's entrypoint is: `entrypoint` in `backend_dir`, named
+/// for this platform.
 ///
 /// On Windows a build of a backend is `<entrypoint>.exe`. The manifest names
-/// the entrypoint once for every platform, so one with no extension that is
-/// not there as named is looked for with `.exe`.
+/// the entrypoint once for every platform, so one with no extension is
+/// looked for with `.exe` there. The indexer requires the same name in a
+/// Windows build's archive: both use
+/// [`super_engine_spec::manifest::entrypoint_file_name`].
 #[must_use]
 pub fn entrypoint_path(backend_dir: &Path, entrypoint: &str) -> PathBuf {
-    let path = backend_dir.join(entrypoint);
-    if cfg!(windows) && path.extension().is_none() && !path.is_file() {
-        return path.with_extension("exe");
-    }
-    path
+    backend_dir
+        .join(super_engine_spec::manifest::entrypoint_file_name(entrypoint, cfg!(windows)).as_ref())
 }
 
 /// Validate cross-field invariants the daemon enforces at discovery. A
@@ -120,11 +120,14 @@ pub fn validate_runtime<P: Product>(m: &Manifest<P>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     /// A Windows build of a backend is found by the name its manifest gives,
-    /// with `.exe`; a file of that very name is found as named everywhere.
+    /// with `.exe`, and only so: a file with the bare name is not a Windows
+    /// build, as the indexer holds too. A `.wasm` entrypoint is itself
+    /// everywhere.
     #[test]
     fn an_entrypoint_is_found_with_exe_only_on_windows() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("backend.exe"), b"").unwrap();
+        std::fs::write(dir.path().join("backend"), b"").unwrap();
         let expected = if cfg!(windows) {
             "backend.exe"
         } else {
@@ -134,10 +137,9 @@ mod tests {
             super::entrypoint_path(dir.path(), "backend"),
             dir.path().join(expected)
         );
-        std::fs::write(dir.path().join("backend"), b"").unwrap();
         assert_eq!(
-            super::entrypoint_path(dir.path(), "backend"),
-            dir.path().join("backend")
+            super::entrypoint_path(dir.path(), "backend.wasm"),
+            dir.path().join("backend.wasm")
         );
     }
 

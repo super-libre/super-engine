@@ -71,7 +71,9 @@ pub fn resolve<P: Product>(local_path: &Path) -> Result<IndexBackend<P::IndexMod
     if !crate::backends::entrypoint_path(local_path, &m.backend.entrypoint).is_file() {
         return Err(ResolveError::NoEntrypoint(
             local_path.display().to_string(),
-            m.backend.entrypoint.clone(),
+            // The file looked for: `<entrypoint>.exe` on Windows.
+            super_engine_spec::manifest::entrypoint_file_name(&m.backend.entrypoint, cfg!(windows))
+                .into_owned(),
         ));
     }
 

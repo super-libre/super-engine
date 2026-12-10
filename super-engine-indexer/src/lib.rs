@@ -337,7 +337,12 @@ async fn resolve_index_assets<P: Product>(
             let (size, sha256) = assets::download_to_file(http, &url, f, &dest).await?;
             pins.push(IndexAsset { url, size, sha256 });
         }
-        assets::validate_subprocess_parts(tmp.paths(), &sa.label(), &m.backend.entrypoint)?;
+        assets::validate_subprocess_parts(
+            tmp.paths(),
+            &sa.label(),
+            &m.backend.entrypoint,
+            &sa.target,
+        )?;
         idx_assets.subprocess.push(subprocess_index_entry(sa, pins));
         // `tmp` drops here (validation done), removing the parts.
     }
