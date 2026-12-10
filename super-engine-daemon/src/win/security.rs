@@ -37,7 +37,31 @@ impl SecurityDescriptor {
     /// When this user's SID cannot be read.
     pub fn current_user_only() -> io::Result<Self> {
         let user = daemon_user()?.to_string_sid()?;
-        let sddl = wide(format!("D:P(A;;GA;;;{user})(A;;GA;;;SY)").as_ref());
+        Self::from_sddl(&format!("D:P(A;;GA;;;{user})(A;;GA;;;SY)"))
+    }
+
+    /// What [`current_user_only`](Self::current_user_only) allows, and read,
+    /// write and new instances of the pipe for the `AppContainer` named by
+    /// `container_sid`. The low integrity label lets the container, which
+    /// runs at low integrity, write to it; the ACL still names everyone who
+    /// may.
+    ///
+    /// # Errors
+    /// When this user's SID cannot be read.
+    #[cfg(feature = "subprocess")]
+    pub fn current_user_and_container(container_sid: &str) -> io::Result<Self> {
+        let user = daemon_user()?.to_string_sid()?;
+        Self::from_sddl(&format!(
+            "D:P(A;;GA;;;{user})(A;;GA;;;SY)(A;;GRGW;;;{container_sid})S:(ML;;NW;;;LW)"
+        ))
+    }
+
+    /// The descriptor `sddl` describes.
+    ///
+    /// # Errors
+    /// When `sddl` is not a valid descriptor.
+    pub(super) fn from_sddl(sddl: &str) -> io::Result<Self> {
+        let sddl = wide(sddl.as_ref());
         let mut descriptor: *mut c_void = std::ptr::null_mut();
         // SAFETY: `sddl` is NUL terminated; `descriptor` is an out pointer,
         // freed on drop.

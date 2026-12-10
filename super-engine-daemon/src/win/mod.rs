@@ -7,6 +7,7 @@
 //! - [`security`]: the pipe's security descriptor, and the owner and ACL of
 //!   a file the daemon trusts by its location.
 //! - [`job`]: the job object a subprocess backend runs in.
+//! - [`sandbox`]: the `AppContainer` a subprocess backend runs in.
 //!
 //! On Unix the kernel names a socket's peer (`SO_PEERCRED`). A named pipe
 //! does the same through `GetNamedPipeClientProcessId`, and its client's user
@@ -16,6 +17,8 @@
 #[cfg(feature = "subprocess")]
 pub mod job;
 pub mod pipe;
+#[cfg(feature = "subprocess")]
+pub mod sandbox;
 pub mod security;
 
 use std::io;

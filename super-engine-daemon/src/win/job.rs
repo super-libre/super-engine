@@ -8,9 +8,7 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject, TerminateJobObject,
 };
-use windows_sys::Win32::System::Threading::{
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
-};
+use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
 
 use super::{Handle, open_process};
 
@@ -47,15 +45,17 @@ impl KillOnCloseJob {
         Ok(Self(job))
     }
 
-    /// Put process `pid` in the job. Every process it starts from then on is
-    /// in the job too.
+    /// Put the process `process` is a handle to in the job. Every process it
+    /// starts from then on is in the job too.
     ///
     /// # Errors
-    /// When the process cannot be opened or assigned.
-    pub fn assign(&self, pid: u32) -> io::Result<()> {
-        let process = open_process(pid, PROCESS_SET_QUOTA | PROCESS_TERMINATE)?;
+    /// When the process cannot be assigned.
+    pub(super) fn assign_handle(
+        &self,
+        process: windows_sys::Win32::Foundation::HANDLE,
+    ) -> io::Result<()> {
         // SAFETY: both handles are live.
-        if unsafe { AssignProcessToJobObject(self.0.0, process.0) } == 0 {
+        if unsafe { AssignProcessToJobObject(self.0.0, process) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -101,7 +101,10 @@ mod tests {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .unwrap();
-        let assigned = job.assign(child.id());
+        let assigned = {
+            use std::os::windows::io::AsRawHandle as _;
+            job.assign_handle(child.as_raw_handle())
+        };
         let child_inside = job.contains(child.id());
         let self_inside = job.contains(std::process::id());
         job.terminate();

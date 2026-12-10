@@ -14,11 +14,12 @@
 //!
 //! The sandbox is the one genuinely per-platform part: a hardened
 //! `systemd-run --user` transient unit on Linux (`systemd`), a `sandbox-exec`
-//! profile on macOS (`sandbox_exec`), and on Windows a job object that is no
-//! sandbox at all (`job`). Each exposes the same handle — spawn, label, logs,
-//! stop — so everything else here is the same code on all three. Their module
-//! docs set out what each confines, where macOS is weaker, and that Windows
-//! confines nothing yet.
+//! profile on macOS (`sandbox_exec`), and an `AppContainer` in a job object on
+//! Windows (`job`). Each exposes the same handle — spawn, label, logs, stop —
+//! so everything else here is the same code on all three. Their module docs
+//! set out what each confines, and where each is weaker or stricter than the
+//! others. A backend whose sandbox cannot be set up does not start: there is
+//! no unsandboxed fallback on any platform.
 //!
 //! Everything named after the product — the unit names, the environment the
 //! backend reads, the directories — comes from the [`ProductSpec`] passed in.
@@ -201,16 +202,17 @@ trait Supervise: Send + Sync {
     /// Stop the backend, awaiting its exit. Dropping the handle stops it too,
     /// blocking.
     fn stop(&mut self) -> BoxFuture<'_, ()>;
-    /// Whether process `pid` is the backend, or one it started. Windows asks
-    /// it of the process serving the backend's pipe, whose name anyone could
-    /// have taken first; a Unix socket sits in a folder only this user can
-    /// write.
+    /// Whether process `pid` may serve the backend's pipe: the backend, one
+    /// it started, or the daemon, which made the first instance. Windows asks
+    /// it of each connection, since another program of this user could make
+    /// an instance of the pipe too; a Unix socket sits in a folder only this
+    /// user can write.
     #[cfg(windows)]
     fn runs(&self, pid: u32) -> bool;
 }
 
 /// The platform's sandbox: a `systemd --user` unit on Linux, `sandbox-exec`
-/// on macOS, a job object on Windows.
+/// on macOS, an `AppContainer` in a job object on Windows.
 struct Platform;
 
 impl Spawn for Platform {
@@ -255,8 +257,9 @@ struct Sandbox<'a> {
     cache_dir: &'a Path,
     socket: &'a Path,
     /// Unread on macOS, where there are no GPU device nodes to withhold (see
-    /// `sandbox_exec::spawn_sandboxed`), and on Windows, which withholds
-    /// nothing.
+    /// `sandbox_exec::spawn_sandboxed`), and on Windows, where the container
+    /// is granted nothing per device: what a GPU runtime needs there is yet
+    /// to be tried on GPU hardware.
     #[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
     devices: &'a [Device],
 }
@@ -758,9 +761,8 @@ impl SubprocessBackend {
     }
 
     /// Open a connection to the backend's named pipe, once it is shown to be
-    /// the backend's: the process serving it must be in the backend's job.
-    /// A pipe name is not in a folder only this user can write, as a socket
-    /// is, so another program could have taken it first.
+    /// the backend's: the process serving it must be in the backend's job,
+    /// or be this daemon, which made the instance the backend was handed.
     #[cfg(windows)]
     async fn connect(&self) -> Result<tokio::net::windows::named_pipe::NamedPipeClient> {
         let socket = &self.instance.socket;
@@ -961,6 +963,25 @@ pub async fn cleanup_orphans(product: &ProductSpec) {
         product, "backends",
     ))
     .await;
+}
+
+/// Remove what a backend's sandbox keeps after the backend in the folder
+/// named `dir_name` is uninstalled. Call it once the folder is gone.
+///
+/// Windows keeps the backend's `AppContainer` profile, and this removes it.
+/// Linux and macOS keep nothing: a unit and a profile last only as long as
+/// the backend runs.
+///
+/// # Errors
+/// When there is a profile to remove and it cannot be removed.
+pub fn remove_sandbox(product: &ProductSpec, dir_name: &str) -> std::io::Result<()> {
+    #[cfg(windows)]
+    return job::remove_sandbox(product.slug, dir_name);
+    #[cfg(not(windows))]
+    {
+        let _ = (product, dir_name);
+        Ok(())
+    }
 }
 
 /// Where the NVIDIA driver keeps its PTX-to-SASS translations, relative to the
