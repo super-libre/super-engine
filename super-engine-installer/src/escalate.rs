@@ -2,6 +2,7 @@
 //! Privilege escalation: pick `sudo` (TTY) or `pkexec` (no TTY / GUI) and
 //! re-exec this same binary under it for the `--root-phase` step.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -31,7 +32,12 @@ pub fn which(bin: &str, path_env: &str) -> Option<PathBuf> {
         if !meta.is_file() {
             continue;
         }
-        if meta.permissions().mode() & 0o111 != 0 {
+        #[cfg(unix)]
+        let runnable = meta.permissions().mode() & 0o111 != 0;
+        // Windows has no executable bit.
+        #[cfg(windows)]
+        let runnable = true;
+        if runnable {
             return Some(candidate);
         }
     }
@@ -210,7 +216,9 @@ pub async fn run_root_phase(method: Method, manifest_path: &Path) -> Result<(), 
     Err(classify_failure(escalator, status.code(), &stderr))
 }
 
-#[cfg(test)]
+// Unix only: these write executables with modes and run shell scripts, for
+// the Linux and macOS install this installer lays out.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::test_dir::TestDir;

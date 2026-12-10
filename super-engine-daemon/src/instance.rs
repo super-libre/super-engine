@@ -10,6 +10,7 @@
 //! [`InstanceLock`] stops a second daemon before it does any of that.
 
 use std::fs::{File, OpenOptions, TryLockError};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -79,13 +80,11 @@ impl InstanceLock {
         if let Some(dir) = lock_path.parent() {
             std::fs::create_dir_all(dir).map_err(io)?;
         }
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&lock_path)
-            .map_err(io)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options.open(&lock_path).map_err(io)?;
         match file.try_lock() {
             Ok(()) => Ok(Self {
                 socket_path: socket_path.to_owned(),

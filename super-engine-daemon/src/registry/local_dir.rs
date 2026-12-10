@@ -171,7 +171,9 @@ description = "Test backend."
 
     #[test]
     fn rejects_missing_dir() {
-        let err = resolve(Path::new("/this/should/not/exist/super_engine_test")).unwrap_err();
+        // Absolute on every platform: a Windows path needs its drive.
+        let dir = tempdir().unwrap();
+        let err = resolve(&dir.path().join("should-not-exist")).unwrap_err();
         assert!(matches!(err, ResolveError::NotFound(_)));
     }
 

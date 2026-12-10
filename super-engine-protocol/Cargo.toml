@@ -10,7 +10,6 @@
 [dependencies]
     dirs.workspace = true
     env_logger.workspace = true
-    libc.workspace = true
     log.workspace = true
     serde.workspace = true
     serde_json.workspace = true
@@ -18,6 +17,10 @@
     strum.workspace = true
     strum_macros.workspace = true
     utoipa = { workspace = true, optional = true }
+
+# `getuid` and `confstr` for the runtime directory on Linux and macOS.
+[target.'cfg(unix)'.dependencies]
+    libc.workspace = true
 
 [features]
     # `audio::analysis`: the FFT that turns samples into `FrequencyData`.

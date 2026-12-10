@@ -34,6 +34,7 @@ mod test_dir;
 mod verify;
 
 use std::io::IsTerminal;
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
@@ -154,12 +155,13 @@ impl StagingGuard {
             random_suffix()
         );
         let path = std::env::temp_dir().join(name);
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
-            .map_err(|e| {
-                InstallError::InstallFailed(format!("create staging dir {}: {e}", path.display()))
-            })?;
+        #[cfg_attr(windows, allow(unused_mut))]
+        let mut dir = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        dir.mode(0o700);
+        dir.create(&path).map_err(|e| {
+            InstallError::InstallFailed(format!("create staging dir {}: {e}", path.display()))
+        })?;
         let path = std::fs::canonicalize(&path).map_err(|e| {
             InstallError::InstallFailed(format!("resolve staging dir {}: {e}", path.display()))
         })?;

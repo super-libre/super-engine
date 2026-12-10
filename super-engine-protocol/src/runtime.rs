@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Secure path helpers: socket-path construction under the per-user runtime
 //! directory — `$XDG_RUNTIME_DIR/<short name>/` on Linux, the Darwin
-//! per-user temp directory's `<short name>/` on macOS.
+//! per-user temp directory's `<short name>/` on macOS, and
+//! `%LOCALAPPDATA%\<short name>\` on Windows.
 
 use crate::product::ProductSpec;
 
@@ -14,6 +15,11 @@ pub const SUN_PATH_MAX: usize = 108;
 /// See [`SUN_PATH_MAX`].
 #[cfg(target_os = "macos")]
 pub const SUN_PATH_MAX: usize = 104;
+/// See [`SUN_PATH_MAX`]. Windows serves a named pipe, not a socket, and the
+/// pipe's name may be up to 256 characters. A backend's instance key is still
+/// budgeted against its path, and Linux's budget fits in a pipe name.
+#[cfg(windows)]
+pub const SUN_PATH_MAX: usize = 108;
 
 /// Directory prefixes a runtime path is allowed to resolve under.
 ///
@@ -74,6 +80,29 @@ fn runtime_dir_hint() -> String {
     darwin_user_temp_dir().unwrap_or_else(|| "/tmp".to_string())
 }
 
+/// See [`runtime_dir_hint`].
+///
+/// Windows: `%LOCALAPPDATA%`, the user's own local application data folder,
+/// which only that user, `SYSTEM` and administrators can open.
+/// `$XDG_RUNTIME_DIR` is honored when set, as on macOS, for the daemon's own
+/// tests; [`is_allowed`] still requires it to be under `%LOCALAPPDATA%`.
+#[cfg(windows)]
+fn runtime_dir_hint() -> String {
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
+        && !xdg.is_empty()
+    {
+        return xdg;
+    }
+    local_app_data().map_or_else(String::new, |dir| dir.to_string_lossy().into_owned())
+}
+
+/// `%LOCALAPPDATA%`, as the shell knows it (`FOLDERID_LocalAppData`), not as
+/// the environment variable says.
+#[cfg(windows)]
+fn local_app_data() -> Option<std::path::PathBuf> {
+    dirs::data_local_dir()
+}
+
 /// `confstr(_CS_DARWIN_USER_TEMP_DIR)` — the per-user temp directory, e.g.
 /// `/var/folders/xt/<hash>/T/`, with its trailing slash trimmed.
 ///
@@ -121,7 +150,7 @@ fn darwin_user_temp_dir() -> Option<String> {
 /// SSRF/traversal guards with a hand-rolled runtime-dir join.
 #[must_use]
 pub fn secure_runtime_path(product: &ProductSpec, relative: &str) -> std::path::PathBuf {
-    let fallback = || std::path::PathBuf::from(format!("/tmp/{}/{relative}", product.short_name));
+    let fallback = || fallback_path(product, relative);
     let runtime_dir = runtime_dir_hint();
 
     if runtime_dir.is_empty() || runtime_dir.len() > 256 {
@@ -151,11 +180,41 @@ pub fn secure_runtime_path(product: &ProductSpec, relative: &str) -> std::path::
     }
 }
 
+/// Where [`secure_runtime_path`] puts `relative` when the runtime dir is
+/// unusable: `/tmp/<short name>/<relative>`.
+#[cfg(unix)]
+fn fallback_path(product: &ProductSpec, relative: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("/tmp/{}/{relative}", product.short_name))
+}
+
+/// See the Unix [`fallback_path`]. Windows has no `/tmp`: the user's temp
+/// folder, `%TEMP%\<short name>\<relative>`.
+#[cfg(windows)]
+fn fallback_path(product: &ProductSpec, relative: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(product.short_name).join(relative)
+}
+
 /// Whether `path` sits under one of [`ALLOWED_PREFIXES`].
+#[cfg(unix)]
 fn is_allowed(path: &str) -> bool {
     ALLOWED_PREFIXES
         .iter()
         .any(|prefix| path.starts_with(prefix))
+}
+
+/// Whether `path` sits under `%LOCALAPPDATA%`, the Windows counterpart of
+/// [`ALLOWED_PREFIXES`]: a folder of the user's own, which no other user can
+/// create anything in.
+///
+/// Windows paths compare without case, and a canonical one is spelled
+/// `\\?\C:\...`, so both sides drop that prefix and are lowercased first.
+#[cfg(windows)]
+fn is_allowed(path: &str) -> bool {
+    fn comparable(path: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(path.strip_prefix(r"\\?\").unwrap_or(path).to_lowercase())
+    }
+    local_app_data()
+        .is_some_and(|root| comparable(path).starts_with(comparable(&root.to_string_lossy())))
 }
 
 /// Get the path of the product's HTTP-protocol Unix socket
@@ -186,35 +245,53 @@ mod tests {
 
     /// A runtime dir this platform accepts, used as the "honored" case below.
     #[cfg(target_os = "linux")]
-    const GOOD_RUNTIME_DIR: &str = "/run/user/1000";
+    fn good_runtime_dir() -> String {
+        "/run/user/1000".to_string()
+    }
     #[cfg(target_os = "macos")]
-    const GOOD_RUNTIME_DIR: &str = "/tmp/super-engine-test-runtime";
+    fn good_runtime_dir() -> String {
+        "/tmp/super-engine-test-runtime".to_string()
+    }
+    #[cfg(windows)]
+    fn good_runtime_dir() -> String {
+        local_app_data()
+            .expect("%LOCALAPPDATA%")
+            .join("super-engine-test-runtime")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// A runtime dir this platform refuses, though it exists.
+    #[cfg(unix)]
+    const OUTSIDE_RUNTIME_DIR: &str = "/etc/passwd";
+    #[cfg(windows)]
+    const OUTSIDE_RUNTIME_DIR: &str = r"C:\Windows\System32";
 
     #[test]
     fn secure_runtime_path_guards_runtime_dir() {
         // A runtime dir on the allowlist is honored.
         unsafe {
-            std::env::set_var("XDG_RUNTIME_DIR", GOOD_RUNTIME_DIR);
+            std::env::set_var("XDG_RUNTIME_DIR", good_runtime_dir());
         }
         let path = secure_runtime_path(&TEST, "super-test-http.sock");
         assert!(path.to_string_lossy().contains("super-test-http.sock"));
 
-        // Path traversal falls back to /tmp/test/.
+        // Path traversal falls back to /tmp/test/ (%TEMP%\test\ on Windows).
         unsafe {
             std::env::set_var("XDG_RUNTIME_DIR", "../../../etc");
         }
         assert_eq!(
             secure_runtime_path(&TEST, "super-test-http.sock"),
-            std::path::PathBuf::from("/tmp/test/super-test-http.sock")
+            fallback_path(&TEST, "super-test-http.sock")
         );
 
         // Directory outside the whitelist falls back.
         unsafe {
-            std::env::set_var("XDG_RUNTIME_DIR", "/etc/passwd");
+            std::env::set_var("XDG_RUNTIME_DIR", OUTSIDE_RUNTIME_DIR);
         }
         assert_eq!(
             secure_runtime_path(&TEST, "super-test-http.sock"),
-            std::path::PathBuf::from("/tmp/test/super-test-http.sock")
+            fallback_path(&TEST, "super-test-http.sock")
         );
 
         // Over-long dir falls back.
@@ -224,7 +301,7 @@ mod tests {
         }
         assert_eq!(
             secure_runtime_path(&TEST, "super-test-http.sock"),
-            std::path::PathBuf::from("/tmp/test/super-test-http.sock")
+            fallback_path(&TEST, "super-test-http.sock")
         );
 
         // With no override at all, the platform default must still land
@@ -246,7 +323,7 @@ mod tests {
             is_allowed(&rendered),
             "default runtime path {rendered} is not under an allowed prefix"
         );
-        assert!(rendered.ends_with("test/super-test-http.sock"));
+        assert!(path.ends_with("test/super-test-http.sock"), "{rendered}");
 
         // And it has to fit in `sun_path`. The default is the longest path
         // that is not caller-influenced, so if it does not fit, nothing will.

@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Small filesystem helpers shared by the daemon and the indexer.
 //!
-//! Unix only. The mode a file is created with is part of what these helpers
-//! promise, and a platform without Unix modes could not keep that promise for
-//! [`write_atomic_private`], so this does not build there.
+//! On Unix the mode a file is created with is part of what these helpers
+//! promise. Windows has no modes: a new file takes the ACL its folder passes
+//! down. The daemon writes its private files in the user's own profile, which
+//! only that user, `SYSTEM` and administrators can open, so on Windows the
+//! promise rests on where the file is and `mode` is not applied.
 
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::fs::{File, Permissions};
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -50,7 +54,9 @@ pub fn write_atomic_private(path: &Path, contents: &[u8]) -> io::Result<()> {
 }
 
 /// `mode` is the one the temp file is created with, so the umask still removes
-/// bits from it, as it would for [`std::fs::write`].
+/// bits from it, as it would for [`std::fs::write`]. Windows has no modes, and
+/// ignores it.
+#[cfg_attr(windows, allow(unused_variables))]
 fn write_atomic_with_mode(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
     let file_name = path.file_name().ok_or_else(|| {
         io::Error::new(
@@ -68,21 +74,48 @@ fn write_atomic_with_mode(path: &Path, contents: &[u8], mode: u32) -> io::Result
     prefix.push(".");
 
     // Until `persist` succeeds, dropping `tmp` (on any `?` below) removes it.
-    let mut tmp = tempfile::Builder::new()
-        .prefix(&prefix)
-        .suffix(".tmp")
-        .permissions(Permissions::from_mode(mode))
-        .tempfile_in(dir)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(&prefix).suffix(".tmp");
+    #[cfg(unix)]
+    builder.permissions(Permissions::from_mode(mode));
+    let mut tmp = builder.tempfile_in(dir)?;
     tmp.write_all(contents)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(path)?;
-    File::open(dir)?.sync_all()
+    persist(tmp, path)?;
+    // Windows cannot open a directory with `File::open` to sync it. NTFS
+    // journals the rename itself.
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+/// Rename `tmp` over `path`.
+///
+/// Windows refuses a rename over a file another rename is replacing at that
+/// moment, or that something has open, with "access denied", and lets it
+/// through a moment later. So there a refused rename is tried again, for up
+/// to half a second, before its error is returned.
+fn persist(tmp: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
+    const TRIES: u32 = if cfg!(windows) { 50 } else { 1 };
+    const RETRY: std::time::Duration = std::time::Duration::from_millis(10);
+    let mut tmp = tmp;
+    let mut tries = 1;
+    loop {
+        match tmp.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.error.kind() == io::ErrorKind::PermissionDenied && tries < TRIES => {
+                tries += 1;
+                tmp = e.file;
+                std::thread::sleep(RETRY);
+            }
+            Err(e) => return Err(e.error),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{write_atomic, write_atomic_private};
-    use std::os::unix::fs::PermissionsExt;
+    use super::write_atomic;
     use std::path::Path;
 
     /// Names in `dir`, sorted.
@@ -95,7 +128,9 @@ mod tests {
         names
     }
 
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
@@ -112,6 +147,7 @@ mod tests {
         assert_eq!(entries(dir.path()), ["index.json"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_plain_write_gets_the_mode_std_would_give() {
         let dir = tempfile::tempdir().unwrap();
@@ -124,8 +160,11 @@ mod tests {
         assert_eq!(mode(&path), mode(&reference));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_private_write_is_owner_only_even_over_a_wider_file() {
+        use super::write_atomic_private;
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("secrets.ron");
         std::fs::write(&path, b"old").unwrap();

@@ -53,7 +53,10 @@ pub fn parse_or_reset<C: ConfigFile>(content: &str) -> (C, bool) {
 ///
 /// Returns an error if `config` cannot be serialized.
 pub fn to_string<C: ConfigFile>(config: &C) -> anyhow::Result<String> {
-    let mut content = ron::ser::to_string_pretty(config, ron::ser::PrettyConfig::default())?;
+    // `\n` on every platform: ron's default is `\r\n` on Windows, which
+    // would make one config two different files.
+    let pretty = ron::ser::PrettyConfig::default().new_line("\n");
+    let mut content = ron::ser::to_string_pretty(config, pretty)?;
     content.push('\n');
     Ok(content)
 }
