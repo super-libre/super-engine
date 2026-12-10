@@ -50,7 +50,38 @@ wasmtime::component::bindgen!({
 
 // Re-export the generated wire types so later tasks can name them without
 // reaching into the generated module path.
-pub use self::super_engine::realtime::ws::{CloseFrame, WsError, WsFrame};
+pub use self::super_engine::realtime::ws::WsError;
+pub use crate::realtime::{
+    CONSUMER_INCOMING_CAPACITY, CloseFrame, ConsumerStreamTransport, WsFrame,
+};
+
+use self::super_engine::realtime::ws as wit;
+
+impl From<WsFrame> for wit::WsFrame {
+    fn from(frame: WsFrame) -> Self {
+        match frame {
+            WsFrame::Text(text) => Self::Text(text),
+            WsFrame::Binary(data) => Self::Binary(data),
+            WsFrame::Close(close) => Self::Close(wit::CloseFrame {
+                code: close.code,
+                reason: close.reason,
+            }),
+        }
+    }
+}
+
+impl From<wit::WsFrame> for WsFrame {
+    fn from(frame: wit::WsFrame) -> Self {
+        match frame {
+            wit::WsFrame::Text(text) => Self::Text(text),
+            wit::WsFrame::Binary(data) => Self::Binary(data),
+            wit::WsFrame::Close(close) => Self::Close(CloseFrame {
+                code: close.code,
+                reason: close.reason,
+            }),
+        }
+    }
+}
 
 /// A live outgoing WebSocket connection owned by the host. Stored in
 /// `Host.table`; the handle is returned to the guest. `None` means the stream
@@ -63,7 +94,7 @@ pub struct WsStreamResource {
     /// [`Pollable::ready`] reads one frame and parks it here for the `recv`
     /// that follows. Readiness therefore stays non-destructive from the guest's
     /// side: every frame `ready` observes is still delivered by `recv`.
-    pending: Option<std::result::Result<WsFrame, WsError>>,
+    pending: Option<std::result::Result<wit::WsFrame, WsError>>,
 }
 
 impl WsStreamResource {
@@ -81,31 +112,31 @@ impl WsStreamResource {
     /// lose a frame — `StreamExt::next` leaves partially-read bytes in
     /// tungstenite's own buffer, and a frame that *has* been decoded is stored
     /// by the caller with no await in between.
-    async fn next_frame(&mut self) -> std::result::Result<WsFrame, WsError> {
+    async fn next_frame(&mut self) -> std::result::Result<wit::WsFrame, WsError> {
         let Some(stream) = self.stream.as_mut() else {
             return Err(WsError::Closed);
         };
         loop {
             match stream.next().await {
                 Some(Ok(Message::Text(text))) => {
-                    return Ok(WsFrame::Text(text.as_str().to_string()));
+                    return Ok(wit::WsFrame::Text(text.as_str().to_string()));
                 }
-                Some(Ok(Message::Binary(data))) => return Ok(WsFrame::Binary(data.into())),
+                Some(Ok(Message::Binary(data))) => return Ok(wit::WsFrame::Binary(data.into())),
                 Some(Ok(Message::Close(frame))) => {
                     // Emit the close once, then mark the stream closed so the
                     // next recv returns `WsError::Closed`.
                     self.stream = None;
                     let close = frame.map_or(
-                        CloseFrame {
+                        wit::CloseFrame {
                             code: 1005,
                             reason: String::new(),
                         },
-                        |f| CloseFrame {
+                        |f| wit::CloseFrame {
                             code: f.code.into(),
                             reason: f.reason.as_str().to_string(),
                         },
                     );
-                    return Ok(WsFrame::Close(close));
+                    return Ok(wit::WsFrame::Close(close));
                 }
                 // Ping/pong are handled by tungstenite's auto-pong; skip them
                 // and read the next data frame.
@@ -132,24 +163,6 @@ impl wasmtime_wasi::p2::Pollable for WsStreamResource {
     }
 }
 
-/// Capacity of the consumer→guest `incoming` channel. Bounds per-session memory:
-/// a client streaming audio faster than the guest drains it applies TCP
-/// backpressure rather than growing an unbounded buffer (audit 2 Tier 1 #7).
-pub const CONSUMER_INCOMING_CAPACITY: usize = 256;
-
-/// The host-side bridge between the consumer-facing axum WebSocket and the
-/// guest's realtime session. The axum endpoint task owns the opposite ends of
-/// these channels: it forwards frames it reads off the consumer socket into
-/// `incoming`, and writes frames the guest emits on `outgoing` back to the
-/// consumer.
-pub struct ConsumerStreamTransport {
-    /// Frames arriving FROM the consumer (axum) TO the guest. Bounded
-    /// ([`CONSUMER_INCOMING_CAPACITY`]) so a fast producer can't exhaust memory.
-    pub incoming: tokio::sync::mpsc::Receiver<WsFrame>,
-    /// Frames the guest sends OUT to the consumer (axum forwards them).
-    pub outgoing: tokio::sync::mpsc::UnboundedSender<WsFrame>,
-}
-
 /// A live consumer WebSocket the daemon owns and hands to the guest's
 /// `ws-server.handle`. Stored in `Host.table`; the handle is passed into the
 /// guest. `None` means the session has been closed — further sends/recvs fail
@@ -158,7 +171,7 @@ pub struct ConsumerStreamResource {
     transport: Option<ConsumerStreamTransport>,
     /// One-frame lookahead, for the same reason as
     /// [`WsStreamResource::pending`]: readiness must not consume.
-    pending: Option<std::result::Result<WsFrame, WsError>>,
+    pending: Option<std::result::Result<wit::WsFrame, WsError>>,
 }
 
 impl ConsumerStreamResource {
@@ -168,12 +181,12 @@ impl ConsumerStreamResource {
     /// Cancel-safe: `tokio::sync::mpsc::Receiver::recv` is documented not to
     /// lose a message when its future is dropped, which is what lets `poll`
     /// race this against the upstream's readiness.
-    async fn next_frame(&mut self) -> std::result::Result<WsFrame, WsError> {
+    async fn next_frame(&mut self) -> std::result::Result<wit::WsFrame, WsError> {
         let Some(transport) = self.transport.as_mut() else {
             return Err(WsError::Closed);
         };
         if let Some(frame) = transport.incoming.recv().await {
-            Ok(frame)
+            Ok(frame.into())
         } else {
             // The consumer (axum) hung up: mark the session closed so the next
             // recv also returns `WsError::Closed`.
@@ -335,7 +348,7 @@ impl self::super_engine::realtime::ws::HostWsStream for Host {
     async fn recv(
         &mut self,
         self_: Resource<WsStreamResource>,
-    ) -> Result<Result<WsFrame, WsError>> {
+    ) -> Result<Result<wit::WsFrame, WsError>> {
         let res = self.table.get_mut(&self_)?;
         // A frame `subscribe`/`ready` already pulled off the socket is handed
         // over before touching the stream again.
@@ -406,7 +419,7 @@ impl self::super_engine::realtime::ws::HostConsumerStream for Host {
     async fn recv(
         &mut self,
         self_: Resource<ConsumerStreamResource>,
-    ) -> Result<Result<WsFrame, WsError>> {
+    ) -> Result<Result<wit::WsFrame, WsError>> {
         let res = self.table.get_mut(&self_)?;
         // A frame `subscribe`/`ready` already took off the channel is handed
         // over before awaiting another.
@@ -514,7 +527,7 @@ fn add_ws_stream_methods(inst: &mut wasmtime::component::LinkerInstance<'_, Host
 
     type Ws = Resource<WsStreamResource>;
     type Sent = std::result::Result<(), WsError>;
-    type Received = std::result::Result<WsFrame, WsError>;
+    type Received = std::result::Result<wit::WsFrame, WsError>;
 
     inst.func_wrap_async(
         "[method]ws-stream.send-text",
@@ -576,7 +589,7 @@ fn add_consumer_stream_methods(
 
     type Consumer = Resource<ConsumerStreamResource>;
     type Sent = std::result::Result<(), WsError>;
-    type Received = std::result::Result<WsFrame, WsError>;
+    type Received = std::result::Result<wit::WsFrame, WsError>;
 
     inst.func_wrap_async(
         "[method]consumer-stream.send-text",
@@ -627,4 +640,24 @@ fn add_consumer_stream_methods(
         },
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_crosses_the_component_boundary_unchanged() {
+        let frames = [
+            WsFrame::Text("{\"type\":\"start\"}".into()),
+            WsFrame::Binary(vec![1, 2, 3]),
+            WsFrame::Close(CloseFrame {
+                code: 1000,
+                reason: "bye".into(),
+            }),
+        ];
+        for frame in frames {
+            assert_eq!(WsFrame::from(wit::WsFrame::from(frame.clone())), frame);
+        }
+    }
 }
