@@ -211,7 +211,11 @@ fn is_allowed(path: &str) -> bool {
 #[cfg(windows)]
 fn is_allowed(path: &str) -> bool {
     fn comparable(path: &str) -> std::path::PathBuf {
-        std::path::PathBuf::from(path.strip_prefix(r"\\?\").unwrap_or(path).to_lowercase())
+        std::path::PathBuf::from(
+            path.strip_prefix(VERBATIM_PREFIX)
+                .unwrap_or(path)
+                .to_lowercase(),
+        )
     }
     local_app_data()
         .is_some_and(|root| comparable(path).starts_with(comparable(&root.to_string_lossy())))
@@ -237,6 +241,38 @@ pub fn get_http_socket_path(product: &ProductSpec) -> std::path::PathBuf {
     }
     secure_runtime_path(product, &product.socket_file())
 }
+
+/// The named pipe a daemon serves for the socket `path` on Windows:
+/// `\\.\pipe\` and the path, lowercased, with its separators and drive
+/// colon as `_`.
+///
+/// Windows has no Unix sockets for tokio to serve, so the daemon serves a
+/// named pipe instead. Everything else still names the endpoint by its path:
+/// the lock file beside it, `<PREFIX>_HTTP_SOCKET`, the log. The daemon and
+/// every client derive the pipe's name from that path here, so they agree on
+/// it as they agree on the path. The path is in the user's own
+/// `%LOCALAPPDATA%`, so the name is per user too. What keeps other users off
+/// the pipe is its ACL, not its name.
+///
+/// A pure function of the path's text, the same on every platform, so it is
+/// tested everywhere.
+#[must_use]
+pub fn pipe_name(path: &std::path::Path) -> String {
+    let path = path.to_string_lossy();
+    let flat: String = path
+        .strip_prefix(VERBATIM_PREFIX)
+        .unwrap_or(&path)
+        .chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' => '_',
+            c => c.to_ascii_lowercase(),
+        })
+        .collect();
+    format!(r"\\.\pipe\{flat}")
+}
+
+/// The prefix Windows spells a canonical path with: `\\?\C:\...`.
+const VERBATIM_PREFIX: &str = r"\\?\";
 
 #[cfg(test)]
 mod tests {
@@ -391,5 +427,39 @@ mod tests {
             "{}",
             other.display()
         );
+    }
+
+    /// Both ends derive the pipe from the path, so the name must depend on
+    /// the path alone, and spell a valid pipe name: no `\\` after the
+    /// `\\.\pipe\` prefix, and the same for either spelling of one path.
+    #[test]
+    fn a_pipe_is_named_after_its_socket_path() {
+        let path = std::path::Path::new(r"C:\Users\Ana\AppData\Local\voice\super-voice-http.sock");
+        let name = pipe_name(path);
+        assert_eq!(
+            name,
+            r"\\.\pipe\c__users_ana_appdata_local_voice_super-voice-http.sock"
+        );
+        assert!(!name[r"\\.\pipe\".len()..].contains('\\'), "{name}");
+        // The canonical spelling and a different case name the same pipe.
+        let verbatim =
+            std::path::Path::new(r"\\?\c:\users\ana\appdata\local\VOICE\super-voice-http.sock");
+        assert_eq!(pipe_name(verbatim), name);
+        // Forward slashes, as a test or an override may write them.
+        let forward =
+            std::path::Path::new("C:/Users/Ana/AppData/Local/voice/super-voice-http.sock");
+        assert_eq!(pipe_name(forward), name);
+    }
+
+    /// Two products, or a backend and its daemon, never share a pipe.
+    #[test]
+    fn different_paths_name_different_pipes() {
+        let daemon = pipe_name(std::path::Path::new(r"C:\x\voice\super-voice-http.sock"));
+        let backend = pipe_name(std::path::Path::new(
+            r"C:\x\voice\backends\whisper-tiny.sock",
+        ));
+        let other = pipe_name(std::path::Path::new(r"C:\x\other\super-other-http.sock"));
+        assert_ne!(daemon, backend);
+        assert_ne!(daemon, other);
     }
 }

@@ -102,11 +102,15 @@ fn cached_deny_response(auth: &Auth, consent_key: &ConsentKey, context: &str) ->
 /// An assistant has no uid either, and no exemption: it is refused here. Its
 /// key is minted by the product when the user connects it, never by this
 /// route, so an assistant identity never ends up in a session.
+///
+/// A client on the Windows named pipe has a uid the accept loop gave it: the
+/// daemon's own for a client of the daemon's user, and one no daemon has for
+/// any other (see [`PeerInfo::pipe`]).
 fn reject_foreign_uid(peer: Option<&PeerInfo>) -> Option<Response> {
     if peer.is_some_and(|p| p.web_origin.is_some()) {
         return None;
     }
-    let daemon_uid = unsafe { libc::geteuid() };
+    let daemon_uid = crate::http::peer::daemon_uid();
     match peer.and_then(|p| p.uid) {
         Some(uid) if uid == daemon_uid => None,
         Some(uid) => {
@@ -460,4 +464,17 @@ pub async fn auth_status(ctx: Option<axum::Extension<AuthContext>>) -> Response 
         serde_json::to_string(&payload).unwrap_or_default(),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reject_foreign_uid;
+    use crate::http::PeerInfo;
+
+    /// The pipe's client is refused unless it runs as the daemon's user.
+    #[test]
+    fn a_pipe_client_of_another_user_is_refused() {
+        assert!(reject_foreign_uid(Some(&PeerInfo::pipe(Some(42), false))).is_some());
+        assert!(reject_foreign_uid(Some(&PeerInfo::pipe(Some(42), true))).is_none());
+    }
 }

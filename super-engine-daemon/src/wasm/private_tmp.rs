@@ -140,11 +140,10 @@ fn is_running(pid: u32) -> bool {
     alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-/// Without a way to ask, assume it is: leaving a directory behind is better
-/// than removing a live one.
-#[cfg(not(unix))]
-fn is_running(_pid: u32) -> bool {
-    true
+/// See the Unix [`is_running`].
+#[cfg(windows)]
+fn is_running(pid: u32) -> bool {
+    crate::win::process_is_running(pid)
 }
 
 #[cfg(test)]

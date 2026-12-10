@@ -253,7 +253,8 @@ pub(crate) async fn check_subscribe_status(
 /// fails fast at `connect()` and never reaches this bound.
 pub(crate) const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
-/// Open an HTTP/1.1 connection over a fresh Unix socket, run one request,
+/// Open an HTTP/1.1 connection over a fresh Unix socket (a named pipe on
+/// Windows, see [`crate::local`]), run one request,
 /// and return the streaming response. Shared by every call path.
 ///
 /// `timeout` bounds the wait for the daemon's response headers. Pass
@@ -263,11 +264,11 @@ pub(crate) const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// bounding it would cut the user
 /// off mid-decision.
 pub(crate) async fn open(
-    socket_path: &std::path::PathBuf,
+    socket_path: &std::path::Path,
     req: hyper::Request<RequestBody>,
     timeout: Option<std::time::Duration>,
 ) -> HttpResult<hyper::Response<hyper::body::Incoming>> {
-    let stream = tokio::net::UnixStream::connect(socket_path)
+    let stream = crate::local::connect(socket_path)
         .await
         .map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
@@ -332,7 +333,7 @@ pub(crate) async fn collect_body(
 /// Run a request and deserialize the JSON body into `T`. `401` becomes
 /// `HttpError::InvalidSession`.
 pub(crate) async fn send_request<T: DeserializeOwned>(
-    socket_path: &std::path::PathBuf,
+    socket_path: &std::path::Path,
     req: hyper::Request<RequestBody>,
 ) -> HttpResult<T> {
     send_request_with_timeout(socket_path, req, Some(REQUEST_TIMEOUT)).await
@@ -345,7 +346,7 @@ pub(crate) async fn send_request<T: DeserializeOwned>(
 /// mid-switch and cancel the daemon-side load; progress is observed
 /// out-of-band via the `download_progress` SSE topic instead.
 pub(crate) async fn send_request_with_timeout<T: DeserializeOwned>(
-    socket_path: &std::path::PathBuf,
+    socket_path: &std::path::Path,
     req: hyper::Request<RequestBody>,
     timeout: Option<std::time::Duration>,
 ) -> HttpResult<T> {

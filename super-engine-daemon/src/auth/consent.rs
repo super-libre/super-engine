@@ -127,10 +127,10 @@ async fn read_consent_decision(stdout: tokio::process::ChildStdout) -> ConsentDe
 /// [`ConsentDecision::PopupFailed`]: distinct from a denial, because the user
 /// was never asked.
 ///
-/// Linux spawns the product's consent helper (`<slug>-consent`), installed
-/// beside the daemon; see `locate_consent_helper` for why it is only ever
-/// looked for there.
-#[cfg(target_os = "linux")]
+/// Linux and Windows spawn the product's consent helper (`<slug>-consent`,
+/// `<slug>-consent.exe` on Windows), installed beside the daemon; see
+/// `locate_consent_helper` for why it is only ever looked for there.
+#[cfg(any(target_os = "linux", windows))]
 #[expect(
     clippy::unused_async,
     reason = "shares a signature with the macOS arm, which awaits writing its script to osascript"
@@ -529,7 +529,7 @@ fn is_official_client_in(product: &ProductSpec, daemon_dir: &Path, exe_path: &Pa
     else {
         return false;
     };
-    let Some(name) = resolved.file_name().and_then(|n| n.to_str()) else {
+    let Some(name) = client_name(&resolved) else {
         return false;
     };
     if !official_client_names(product).any(|n| n == name) {
@@ -546,6 +546,17 @@ fn is_official_client_in(product: &ProductSpec, daemon_dir: &Path, exe_path: &Pa
         return false;
     }
     verify_helper_metadata(&resolved).is_ok()
+}
+
+/// The name a client binary is listed under: its file name, without the
+/// `.exe` a Windows build has (in any case, as Windows matches it).
+fn client_name(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    let cut = name.len().saturating_sub(".exe".len());
+    match name.split_at_checked(cut) {
+        Some((stem, ext)) if cfg!(windows) && ext.eq_ignore_ascii_case(".exe") => Some(stem),
+        _ => Some(name),
+    }
 }
 
 /// Whether `dir` is the executables directory of an app nested right in
@@ -607,11 +618,19 @@ fn bundle_helpers_dir(daemon_dir: &Path) -> Option<PathBuf> {
 ///   effective uid (catches "another local user dropped a helper they
 ///   own into the install dir").
 /// - We verify it isn't world-writable.
-#[cfg(target_os = "linux")]
+///
+/// On Windows the owner must be the daemon's user, `SYSTEM`, Administrators
+/// or `TrustedInstaller`, and no one else may write the file: see the Windows
+/// [`verify_helper_metadata`].
+#[cfg(any(target_os = "linux", windows))]
 fn locate_consent_helper(product: &ProductSpec) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
-    let helper = product.consent_helper();
+    let helper = format!(
+        "{}{}",
+        product.consent_helper(),
+        std::env::consts::EXE_SUFFIX
+    );
     let candidate = dir.join(&helper);
     if !candidate.exists() {
         log::warn!(
@@ -672,8 +691,91 @@ fn check_helper_metadata(owner_uid: u32, our_uid: u32, mode: u32) -> Result<(), 
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn verify_helper_metadata(_: &Path) -> Result<(), &'static str> {
+/// See the Unix [`verify_helper_metadata`]. Windows has no uids or modes, so
+/// the same two questions are asked of the file's owner and ACL: the owner
+/// must be the daemon's user or the system's own, and no one else may write
+/// the file. See [`check_windows_helper_security`].
+#[cfg(windows)]
+fn verify_helper_metadata(path: &Path) -> Result<(), &'static str> {
+    let user = crate::win::daemon_user_sid().map_err(|_| "cannot read the daemon's own user")?;
+    let (owner, dacl) = crate::win::security::file_owner_and_dacl(path)
+        .map_err(|_| "cannot read the helper's owner and ACL")?;
+    check_windows_helper_security(&owner, dacl.as_deref(), &user)
+}
+
+/// One entry of a file's DACL, with its SID in string form (`S-1-5-…`).
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone)]
+pub struct FileAce {
+    /// An allow entry, rather than a deny one.
+    pub allows: bool,
+    /// The entry only passes down to what the folder holds, and does not
+    /// apply to the folder itself.
+    pub inherit_only: bool,
+    /// Whom the entry is for.
+    pub sid: String,
+    /// The access it allows or denies.
+    pub mask: u32,
+}
+
+/// `SYSTEM`, Administrators and `TrustedInstaller`: the system's own
+/// accounts, which can already replace the daemon. A file in `Program Files`
+/// is owned by one of them and written by them alone.
+#[cfg(any(windows, test))]
+const SYSTEM_SIDS: [&str; 3] = [
+    "S-1-5-18",
+    "S-1-5-32-544",
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+];
+
+/// Access that lets a holder change what a file runs: write or append to it,
+/// delete it, or take it over by changing its ACL or owner. Generic write
+/// and generic all include these.
+#[cfg(any(windows, test))]
+const REPLACING_ACCESS: u32 = 0x0002 // FILE_WRITE_DATA
+    | 0x0004 // FILE_APPEND_DATA
+    | 0x0001_0000 // DELETE
+    | 0x0004_0000 // WRITE_DAC
+    | 0x0008_0000 // WRITE_OWNER
+    | 0x1000_0000 // GENERIC_ALL
+    | 0x4000_0000; // GENERIC_WRITE
+
+/// Testable core of the Windows [`verify_helper_metadata`]: the helper's
+/// `owner` must be `user` (the daemon's) or one of [`SYSTEM_SIDS`], and its
+/// `dacl` must let no one else write it. `None` is a null DACL, which lets
+/// anyone do anything.
+///
+/// A deny entry is not read as taking a grant back: the check asks only
+/// whether anyone else is granted write, so it can refuse a file Windows
+/// would protect, and never the reverse.
+///
+/// What a build tree inherits is enough to fail it: a folder made right under
+/// `C:\` lets every signed-in user modify what is in it. A daemon trusts its
+/// helper and its clients only where no other user could have put them, as
+/// in `Program Files` or the user's own profile.
+#[cfg(any(windows, test))]
+fn check_windows_helper_security(
+    owner: &str,
+    dacl: Option<&[FileAce]>,
+    user: &str,
+) -> Result<(), &'static str> {
+    let trusted = |sid: &str| sid == user || SYSTEM_SIDS.contains(&sid);
+    if !trusted(owner) {
+        return Err(
+            "helper is owned by someone other than you, SYSTEM, Administrators or TrustedInstaller",
+        );
+    }
+    let Some(dacl) = dacl else {
+        return Err("helper has no ACL, so anyone can replace it");
+    };
+    if dacl.iter().any(|ace| {
+        ace.allows && !ace.inherit_only && ace.mask & REPLACING_ACCESS != 0 && !trusted(&ace.sid)
+    }) {
+        return Err(
+            "helper can be changed by users other than you and the system; install it in a \
+             folder only they can write, such as Program Files or your own profile",
+        );
+    }
     Ok(())
 }
 
@@ -795,6 +897,7 @@ mod tests {
 
     /// `check_helper_metadata`: the ownership/permission gate shared by
     /// the consent-helper lookup and the official-client trust check.
+    #[cfg(unix)]
     mod helper_metadata {
         use super::super::check_helper_metadata;
 
@@ -822,6 +925,96 @@ mod tests {
         }
     }
 
+    /// `check_windows_helper_security`: the same gate, asked of a Windows
+    /// file's owner and ACL. Pure, so it runs on every platform.
+    mod windows_helper_security {
+        use super::super::{FileAce, SYSTEM_SIDS, check_windows_helper_security as check};
+
+        const USER: &str = "S-1-5-21-1-2-3-1001";
+        const OTHER_USER: &str = "S-1-5-21-1-2-3-1002";
+        const AUTHENTICATED_USERS: &str = "S-1-5-11";
+        const USERS: &str = "S-1-5-32-545";
+        /// `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`: what `(RX)` grants.
+        const READ_EXECUTE: u32 = 0x0012_00a9;
+        /// What `(M)` grants: read, execute, write and delete.
+        const MODIFY: u32 = 0x0013_01bf;
+        /// What `(F)` grants.
+        const FULL: u32 = 0x001f_01ff;
+
+        fn ace(sid: &str, mask: u32) -> FileAce {
+            FileAce {
+                allows: true,
+                inherit_only: false,
+                sid: sid.to_string(),
+                mask,
+            }
+        }
+
+        /// What a file in the user's own profile has.
+        fn profile_acl() -> Vec<FileAce> {
+            vec![
+                ace(SYSTEM_SIDS[0], FULL),
+                ace(SYSTEM_SIDS[1], FULL),
+                ace(USER, FULL),
+            ]
+        }
+
+        #[test]
+        fn a_file_in_the_users_profile_is_trusted() {
+            assert!(check(USER, Some(&profile_acl()), USER).is_ok());
+        }
+
+        #[test]
+        fn a_file_in_program_files_is_trusted() {
+            let mut acl = profile_acl();
+            acl.pop();
+            acl.push(ace(USERS, READ_EXECUTE));
+            acl.push(ace(SYSTEM_SIDS[2], FULL));
+            assert!(check(SYSTEM_SIDS[2], Some(&acl), USER).is_ok());
+            // An elevated install leaves Administrators as the owner.
+            assert!(check(SYSTEM_SIDS[1], Some(&acl), USER).is_ok());
+        }
+
+        #[test]
+        fn another_users_file_is_rejected() {
+            assert!(check(OTHER_USER, Some(&profile_acl()), USER).is_err());
+        }
+
+        /// A folder made right under `C:\` passes `(M)` for every signed-in
+        /// user down to what is built in it.
+        #[test]
+        fn a_file_every_user_may_modify_is_rejected() {
+            let mut acl = profile_acl();
+            acl.push(ace(AUTHENTICATED_USERS, MODIFY));
+            assert!(check(USER, Some(&acl), USER).is_err());
+        }
+
+        #[test]
+        fn a_file_every_user_may_read_is_trusted() {
+            let mut acl = profile_acl();
+            acl.push(ace(USERS, READ_EXECUTE));
+            assert!(check(USER, Some(&acl), USER).is_ok());
+        }
+
+        #[test]
+        fn a_null_acl_is_rejected() {
+            assert!(check(USER, None, USER).is_err());
+        }
+
+        /// An inherit-only entry passes down to a folder's children and does
+        /// not apply to the folder itself; a deny entry grants nothing.
+        #[test]
+        fn only_entries_that_grant_write_on_the_file_count() {
+            let mut inherited = ace(AUTHENTICATED_USERS, MODIFY);
+            inherited.inherit_only = true;
+            let mut denied = ace(OTHER_USER, FULL);
+            denied.allows = false;
+            let mut acl = profile_acl();
+            acl.extend([inherited, denied]);
+            assert!(check(USER, Some(&acl), USER).is_ok());
+        }
+    }
+
     #[test]
     fn normalize_sorts_and_dedups() {
         let got = normalize_scopes(&["test".to_string(), "status".to_string(), "test".to_string()]);
@@ -845,13 +1038,25 @@ mod tests {
         fn is_official_client_in(daemon_dir: &Path, exe_path: &Path) -> bool {
             in_dir(&TEST, daemon_dir, exe_path)
         }
-        use std::os::unix::fs::PermissionsExt;
         use std::path::{Path, PathBuf};
 
+        /// A client binary called `name` in `dir`, with Unix `mode`.
+        #[cfg(unix)]
         fn write_executable(dir: &Path, name: &str, mode: u32) -> PathBuf {
+            use std::os::unix::fs::PermissionsExt;
             let path = dir.join(name);
             std::fs::write(&path, b"\x7fELF").unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        }
+
+        /// A client binary called `name` in `dir`: `name.exe`, as a Windows
+        /// build is named, with the ACL the folder passes down. Windows has
+        /// no modes; `_mode` is for the Unix tests that share this.
+        #[cfg(windows)]
+        fn write_executable(dir: &Path, name: &str, _mode: u32) -> PathBuf {
+            let path = dir.join(format!("{name}.exe"));
+            std::fs::write(&path, b"MZ").unwrap();
             path
         }
 
@@ -894,6 +1099,7 @@ mod tests {
             );
         }
 
+        #[cfg(unix)]
         #[test]
         fn world_writable_official_binary_is_rejected() {
             let dir = tempfile::tempdir().unwrap();
@@ -901,6 +1107,56 @@ mod tests {
             assert!(
                 !is_official_client_in(dir.path(), &app),
                 "a world-writable binary could be swapped by anyone"
+            );
+        }
+
+        /// The Windows counterpart of a world-writable binary: one every
+        /// user may modify.
+        #[cfg(windows)]
+        #[test]
+        fn a_client_every_user_may_modify_is_rejected() {
+            let dir = tempfile::tempdir().unwrap();
+            let app = write_executable(dir.path(), "super-test-cli", 0);
+            assert!(is_official_client_in(dir.path(), &app));
+            // `*S-1-1-0` is Everyone, named by its SID so the grant does not
+            // depend on the system's language.
+            let granted = std::process::Command::new("icacls")
+                .arg(&app)
+                .args(["/grant", "*S-1-1-0:(M)"])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(granted.success());
+            assert!(
+                !is_official_client_in(dir.path(), &app),
+                "a binary every user may modify could be swapped by anyone"
+            );
+        }
+
+        /// A Windows client is named without its `.exe`, in any case.
+        #[test]
+        fn a_windows_client_is_named_without_its_exe() {
+            use super::super::client_name;
+            let name = |path: &str| client_name(Path::new(path)).map(str::to_string);
+            if cfg!(windows) {
+                assert_eq!(
+                    name("super-test-app.exe").as_deref(),
+                    Some("super-test-app")
+                );
+                assert_eq!(
+                    name("super-test-app.EXE").as_deref(),
+                    Some("super-test-app")
+                );
+            } else {
+                assert_eq!(
+                    name("super-test-app.exe").as_deref(),
+                    Some("super-test-app.exe")
+                );
+            }
+            assert_eq!(name("super-test-app").as_deref(), Some("super-test-app"));
+            assert_eq!(
+                name(".exe").as_deref(),
+                Some(if cfg!(windows) { "" } else { ".exe" })
             );
         }
 
@@ -1000,6 +1256,7 @@ mod tests {
             assert!(!is_official_client_in(&macos, &app));
         }
 
+        #[cfg(unix)]
         #[test]
         fn world_writable_binary_in_an_app_in_the_bundle_helpers_is_rejected() {
             let root = tempfile::tempdir().unwrap();
@@ -1009,6 +1266,7 @@ mod tests {
             assert!(!is_official_client_in(&macos, &app));
         }
 
+        #[cfg(unix)]
         #[test]
         fn world_writable_binary_in_bundle_helpers_is_rejected() {
             let root = tempfile::tempdir().unwrap();
@@ -1017,6 +1275,7 @@ mod tests {
             assert!(!is_official_client_in(&macos, &cli));
         }
 
+        #[cfg(unix)]
         #[test]
         fn symlink_resolving_outside_daemon_dir_is_rejected() {
             let daemon_dir = tempfile::tempdir().unwrap();

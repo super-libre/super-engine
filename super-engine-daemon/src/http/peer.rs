@@ -6,9 +6,14 @@
 /// Set once, by the accept loop that took the connection, and never inferred
 /// from anything else on [`PeerInfo`]. A Unix peer can lack credentials on a
 /// platform without `peer_cred()`, so "no pid and no uid" does not mean TCP.
+///
+/// On Windows the daemon's local endpoint is a named pipe, and a caller on it
+/// is a [`Self::Unix`] peer: the system names it there, as the kernel does a
+/// Unix socket's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
-    /// The daemon's Unix socket, where the kernel names the caller.
+    /// The daemon's Unix socket (its named pipe on Windows), where the kernel
+    /// names the caller.
     Unix,
     /// The loopback TCP listener, where nothing does.
     Tcp,
@@ -65,6 +70,23 @@ impl PeerInfo {
         }
     }
 
+    /// A caller on the daemon's named pipe on Windows, where a peer has no
+    /// uid.
+    ///
+    /// The pipe's ACL admits only the daemon's user, and the accept loop
+    /// reads the client's user again from the connection. A client of that
+    /// user gets the [`daemon_uid`], and any other client [`FOREIGN_UID`], so
+    /// the uid gate on `/auth/request` refuses it as it refuses another
+    /// user's process on Unix.
+    #[cfg(any(windows, test))]
+    #[must_use]
+    pub fn pipe(pid: Option<u32>, same_user: bool) -> Self {
+        Self::unix(
+            pid,
+            Some(if same_user { daemon_uid() } else { FOREIGN_UID }),
+        )
+    }
+
     /// A caller on the TCP listener, before its origin has been checked.
     ///
     /// The origin is attached later, by the gate that validates it — a
@@ -117,6 +139,28 @@ impl PeerInfo {
         }
     }
 }
+
+/// The uid a peer must have to be the daemon's own user: the daemon's
+/// effective uid.
+#[cfg(unix)]
+#[must_use]
+pub fn daemon_uid() -> u32 {
+    // SAFETY: `geteuid` cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// See the Unix [`daemon_uid`]. Windows has no uids: a pipe peer of the
+/// daemon's own user is given this one by [`PeerInfo::pipe`].
+#[cfg(windows)]
+#[must_use]
+pub fn daemon_uid() -> u32 {
+    0
+}
+
+/// The uid [`PeerInfo::pipe`] gives a peer that is not the daemon's user.
+/// No daemon has it: `(uid_t)-1` is not a uid on Unix either.
+#[cfg(any(windows, test))]
+pub const FOREIGN_UID: u32 = u32::MAX;
 
 #[cfg(test)]
 mod client_id_tests {
@@ -180,6 +224,22 @@ mod client_id_tests {
         assert_eq!(a.client_id(), "assistant:0a1b2c3d");
         assert_ne!(a.client_id(), b.client_id());
         assert_ne!(a.client_id(), PeerInfo::tcp().client_id());
+    }
+
+    /// A Windows pipe peer is the daemon's own user only when the connection
+    /// said so; any other is given a uid no daemon has.
+    #[test]
+    fn a_pipe_peer_is_the_daemons_user_only_when_it_runs_as_it() {
+        use super::{FOREIGN_UID, daemon_uid};
+
+        let own = PeerInfo::pipe(Some(42), true);
+        assert_eq!(own.uid, Some(daemon_uid()));
+        assert_eq!(own.pid, Some(42));
+        assert_eq!(own.transport, Transport::Unix);
+
+        let other = PeerInfo::pipe(Some(42), false);
+        assert_eq!(other.uid, Some(FOREIGN_UID));
+        assert_ne!(other.uid, Some(daemon_uid()));
     }
 
     /// The listener is what the constructor says, whatever else is known. A

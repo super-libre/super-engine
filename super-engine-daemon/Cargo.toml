@@ -87,6 +87,16 @@
     wasmtime-wasi = { version = "48.0.8", optional = true }
     wasmtime-wasi-http = { version = "48.0.8", optional = true }
 
+# Windows: the named pipe's ACL and who is on its other end (src/win).
+[target.'cfg(windows)'.dependencies]
+    windows-sys = { version = "0.61", features = [
+        "Win32_Foundation",
+        "Win32_Security",
+        "Win32_Security_Authorization",
+        "Win32_System_Pipes",
+        "Win32_System_Threading",
+    ] }
+
 [features]
     # The tones a daemon plays as audio cues. Needs an audio output library.
     beeper = ["dep:cpal"]

@@ -34,11 +34,26 @@ struct UninstallResponse {
 /// a fixed handful of bytes, and the daemon writes its own rejections the same
 /// way. Must be called from within a tokio runtime — `bind` registers with the
 /// reactor.
+///
+/// On Windows the socket is the named pipe the client derives from its path,
+/// as a daemon's is.
 fn serve_once(socket: &std::path::Path, status: &'static str, body: &'static str) {
+    #[cfg(unix)]
     let listener = tokio::net::UnixListener::bind(socket).expect("bind test socket");
+    #[cfg(windows)]
+    let pipe = tokio::net::windows::named_pipe::ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(super_engine_protocol::runtime::pipe_name(socket))
+        .expect("create test pipe");
     tokio::spawn(async move {
+        #[cfg(unix)]
         let Ok((mut stream, _)) = listener.accept().await else {
             return;
+        };
+        #[cfg(windows)]
+        let mut stream = match pipe.connect().await {
+            Ok(()) => pipe,
+            Err(_) => return,
         };
         // Read the request head so the client's write completes; the body is
         // irrelevant to what we answer.
