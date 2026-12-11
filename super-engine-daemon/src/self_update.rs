@@ -50,6 +50,7 @@ pub fn target_triple() -> Option<&'static str> {
         ("linux", "aarch64") => Some("aarch64-unknown-linux-gnu"),
         ("macos", "aarch64") => Some("aarch64-apple-darwin"),
         ("macos", "x86_64") => Some("x86_64-apple-darwin"),
+        ("windows", "x86_64") => Some("x86_64-pc-windows-msvc"),
         _ => None,
     }
 }
@@ -78,9 +79,15 @@ fn select_candidate(releases: &[Release], include_prereleases: bool) -> Option<&
 }
 
 /// The file name of `product`'s installer for `triple`,
-/// `<slug>-install-<triple>`.
+/// `<slug>-install-<triple>`, with `.exe` on Windows, which runs a program
+/// only by that extension.
 fn installer_name(product: &ProductSpec, triple: &str) -> String {
-    format!("{}-install-{triple}", product.slug)
+    let exe = if triple.contains("-windows-") {
+        ".exe"
+    } else {
+        ""
+    };
+    format!("{}-install-{triple}{exe}", product.slug)
 }
 
 /// Find `release`'s installer asset for `triple` by exact name match. Pure
@@ -596,6 +603,19 @@ mod tests {
         let asset = find_installer_asset(&TEST, &r, "x86_64-unknown-linux-gnu").unwrap();
         assert_eq!(asset.download_url, "https://dl/i");
         assert!(find_installer_asset(&TEST, &r, "aarch64-unknown-linux-gnu").is_none());
+    }
+
+    /// Windows runs a program only by its `.exe`, so its installer has one.
+    #[test]
+    fn the_windows_installer_ends_in_exe() {
+        assert_eq!(
+            installer_name(&TEST, "x86_64-pc-windows-msvc"),
+            "super-test-install-x86_64-pc-windows-msvc.exe"
+        );
+        assert_eq!(
+            installer_name(&TEST, "x86_64-unknown-linux-gnu"),
+            "super-test-install-x86_64-unknown-linux-gnu"
+        );
     }
 
     /// Two installer assets in the same release for different triples: the
@@ -1126,7 +1146,6 @@ mod target_triple_tests {
     /// architecture. Both Linux aarch64 and Apple Silicon report `aarch64`,
     /// so an arch-only match hands a Mac the Linux installer — which is a
     /// real asset with a real checksum, so nothing downstream catches it.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_triple_names_this_platform() {
         let triple = target_triple().expect("this platform publishes an installer");
@@ -1140,14 +1159,11 @@ mod target_triple_tests {
             triple.ends_with("-apple-darwin"),
             "a macOS build must not claim a non-macOS triple: {triple}"
         );
+        #[cfg(windows)]
+        assert!(
+            triple.ends_with("-pc-windows-msvc"),
+            "a Windows build must not claim a non-Windows triple: {triple}"
+        );
         assert!(triple.starts_with(std::env::consts::ARCH));
-    }
-
-    /// No installer is published for Windows yet, so a Windows build offers
-    /// none, and its update notice falls back to its caption.
-    #[cfg(windows)]
-    #[test]
-    fn windows_has_no_installer_yet() {
-        assert_eq!(target_triple(), None);
     }
 }

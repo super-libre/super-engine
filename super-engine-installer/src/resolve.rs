@@ -9,7 +9,8 @@ use crate::errors::InstallError;
 
 /// Map `std::env::consts::OS` and `ARCH`-shaped strings to a Rust target
 /// triple. Only the platforms the products ship prebuilt releases for are
-/// supported: Linux on x86-64 and ARM, and Macs with Apple silicon. Pure —
+/// supported: Linux on x86-64 and ARM, Macs with Apple silicon, and Windows
+/// on x86-64. Pure —
 /// split out from [`target_triple`] so the whole mapping, unsupported
 /// branches included, is testable without depending on the host actually
 /// running the test.
@@ -22,13 +23,9 @@ fn target_triple_for(os: &str, arch: &str) -> Result<&'static str, InstallError>
         ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
         ("linux", "aarch64") => Ok("aarch64-unknown-linux-gnu"),
         ("linux", other) => Err(InstallError::UnsupportedArch(other.to_string())),
-        (os, arch) => {
-            if os == "macos" && arch == "aarch64" {
-                Ok("aarch64-apple-darwin")
-            } else {
-                Err(InstallError::UnsupportedArch(format!("{os} {arch}")))
-            }
-        }
+        ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
+        ("windows", "x86_64") => Ok("x86_64-pc-windows-msvc"),
+        (os, arch) => Err(InstallError::UnsupportedArch(format!("{os} {arch}"))),
     }
 }
 
@@ -45,6 +42,13 @@ pub fn target_triple() -> Result<&'static str, InstallError> {
 #[must_use]
 pub fn is_mac(triple: &str) -> bool {
     triple.ends_with("-apple-darwin")
+}
+
+/// Whether `triple` is Windows', whose release is installed for the user
+/// alone, with no admin rights.
+#[must_use]
+pub fn is_windows(triple: &str) -> bool {
+    triple.ends_with("-pc-windows-msvc")
 }
 
 /// The release's asset name for product `slug` and `triple` at `tag`,
@@ -548,9 +552,25 @@ mod tests {
             Err(crate::errors::InstallError::UnsupportedArch(a)) if a == "macos x86_64"
         ));
         assert!(matches!(
+            target_triple_for("windows", "aarch64"),
+            Err(crate::errors::InstallError::UnsupportedArch(a)) if a == "windows aarch64"
+        ));
+        assert!(matches!(
             target_triple_for("freebsd", "x86_64"),
             Err(crate::errors::InstallError::UnsupportedArch(a)) if a == "freebsd x86_64"
         ));
+    }
+
+    /// Windows on x86-64 installs a tarball, as Linux does.
+    #[test]
+    fn windows_installs_the_x86_64_tarball() {
+        let triple = target_triple_for("windows", "x86_64").unwrap();
+        assert_eq!(triple, "x86_64-pc-windows-msvc");
+        assert!(is_windows(triple) && !is_mac(triple));
+        assert_eq!(
+            tarball_name(TEST.slug, triple, "v0.4.0"),
+            "super-test-x86_64-pc-windows-msvc.tar.gz"
+        );
     }
 
     /// A Mac release is a disk image, not a tarball.
