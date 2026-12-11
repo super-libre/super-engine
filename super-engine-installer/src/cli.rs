@@ -20,6 +20,8 @@ pub struct Cli {
     pub components: Option<crate::stage::ComponentSelection>,
     pub dry_run: bool,
     pub root_phase: Option<PathBuf>,
+    /// Remove the product: Windows, where Apps & features runs this.
+    pub uninstall: bool,
 }
 
 #[must_use]
@@ -77,6 +79,13 @@ pub fn parse_cli(product: &ProductSpec) -> Cli {
                 .help("Resolve, download, verify, and stage — but install nothing"),
         )
         .arg(
+            Arg::new("uninstall")
+                .long("uninstall")
+                .action(ArgAction::SetTrue)
+                .hide(!cfg!(windows))
+                .help("Remove it, as Apps & features does (Windows)"),
+        )
+        .arg(
             Arg::new("root-phase")
                 .long("root-phase")
                 .value_name("MANIFEST")
@@ -92,5 +101,6 @@ pub fn parse_cli(product: &ProductSpec) -> Cli {
         components: m.get_one::<String>("components").map(|s| s.as_str().into()),
         dry_run: m.get_flag("dry-run"),
         root_phase: m.get_one::<PathBuf>("root-phase").cloned(),
+        uninstall: m.get_flag("uninstall"),
     }
 }

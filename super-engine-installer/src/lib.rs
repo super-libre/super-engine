@@ -32,6 +32,7 @@ mod stage;
 #[cfg(test)]
 mod test_dir;
 mod verify;
+mod windows;
 
 use std::io::IsTerminal;
 #[cfg(unix)]
@@ -46,6 +47,7 @@ use progress::{Event, Phase, Reporter};
 pub use stage::Components;
 use stage::Desktops;
 use super_engine_protocol::ProductSpec;
+pub use windows::WindowsApp;
 
 /// What makes an installer one product's.
 #[derive(Debug, Clone, Copy)]
@@ -85,6 +87,10 @@ pub struct Installer {
     /// image. `None` for a product with no Mac release: a Mac then installs
     /// nothing.
     pub macos: Option<MacApp>,
+    /// The product's Windows release, which Windows installs for the user
+    /// alone. `None` for a product with no Windows release: Windows then
+    /// installs nothing.
+    pub windows: Option<WindowsApp>,
 }
 
 /// Files and units of products an [`Installer`]'s product replaces, by name.
@@ -617,6 +623,10 @@ async fn run(
     cli: &cli::Cli,
     reporter: Reporter,
 ) -> Result<(), InstallError> {
+    #[cfg(windows)]
+    if cli.uninstall {
+        return windows::uninstall(installer, windows_app(installer)?, reporter).await;
+    }
     reporter.emit(&Event::Phase {
         phase: Phase::Resolve,
         message: "resolving release",
@@ -624,6 +634,8 @@ async fn run(
     let triple = resolve::target_triple()?;
     if resolve::is_mac(triple) {
         run_mac(installer, cli, reporter, triple).await
+    } else if resolve::is_windows(triple) {
+        run_windows(installer, cli, reporter, triple).await
     } else {
         run_linux(installer, cli, reporter, triple).await
     }
@@ -780,6 +792,40 @@ async fn run_mac(
     Err(InstallError::UnsupportedArch(triple.to_string()))
 }
 
+/// The product's Windows release, on Windows.
+#[cfg(windows)]
+async fn run_windows(
+    installer: &Installer,
+    cli: &cli::Cli,
+    reporter: Reporter,
+    triple: &str,
+) -> Result<(), InstallError> {
+    windows::run(installer, windows_app(installer)?, cli, reporter, triple).await
+}
+
+/// Only Windows' own triple is Windows'.
+#[cfg(not(windows))]
+#[allow(clippy::unused_async)]
+async fn run_windows(
+    _installer: &Installer,
+    _cli: &cli::Cli,
+    _reporter: Reporter,
+    triple: &str,
+) -> Result<(), InstallError> {
+    Err(InstallError::UnsupportedArch(triple.to_string()))
+}
+
+/// The product's Windows release, or why there is none.
+#[cfg(windows)]
+fn windows_app(installer: &Installer) -> Result<&WindowsApp, InstallError> {
+    installer.windows.as_ref().ok_or_else(|| {
+        InstallError::NoReleaseFound(format!(
+            "{} has no Windows release",
+            installer.product.display_name
+        ))
+    })
+}
+
 /// Run the installer: a product's whole `main`.
 ///
 /// # Panics
@@ -795,6 +841,11 @@ pub fn main(installer: &Installer) -> std::process::ExitCode {
     // Escalated re-exec: sync, no runtime, no env dependence.
     if let Some(manifest) = cli.root_phase {
         return std::process::ExitCode::from(root_phase::run(&manifest));
+    }
+
+    if cli.uninstall && !cfg!(windows) {
+        eprintln!("--uninstall is for Windows; elsewhere, run uninstall.sh");
+        return std::process::ExitCode::FAILURE;
     }
 
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -845,6 +896,7 @@ mod tests {
         gnome_extension: Some(TEST_EXTENSION),
         retired: Retired::NONE,
         macos: None,
+        windows: None,
     };
 
     /// A product that replaced two others, each with an app of its own, and
@@ -865,6 +917,7 @@ mod tests {
             applets: &["super-a-cosmic-applet"],
         },
         macos: None,
+        windows: None,
     };
 
     /// A product with neither add-on.
