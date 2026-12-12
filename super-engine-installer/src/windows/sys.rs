@@ -31,8 +31,8 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, HWND_BROADCAST, PostMessageW, SMTO_ABORTIFHUNG,
-    SendMessageTimeoutW, WM_CLOSE, WM_SETTINGCHANGE,
+    EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, HWND_BROADCAST, IsWindowVisible,
+    PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_CLOSE, WM_SETTINGCHANGE,
 };
 use windows_sys::core::BOOL;
 
@@ -366,7 +366,13 @@ pub fn end(pid: u32) {
     }
 }
 
-/// Ask each top-level window of `pids` to close, as its close button does.
+/// Ask each window of `pids` that the user sees as one, a visible top-level
+/// window with no owner, to close, as its close button does.
+///
+/// Only those: a program's hidden top-level windows are its own machinery.
+/// GPUI's app, for one, runs its event loop on a hidden window, and a
+/// `WM_CLOSE` there destroys it: the app's windows go, and the app keeps
+/// running with none, unseen, until it is ended.
 pub fn close_windows(pids: &[u32]) {
     unsafe extern "system" fn each(window: HWND, pids: LPARAM) -> BOOL {
         // SAFETY: `pids` is the `&[u32]` `close_windows` passed, alive for
@@ -375,7 +381,10 @@ pub fn close_windows(pids: &[u32]) {
         let mut pid = 0u32;
         // SAFETY: `pid` is written by the call.
         unsafe { GetWindowThreadProcessId(window, &raw mut pid) };
-        if pids.contains(&pid) {
+        // SAFETY: querying a window handle Windows just enumerated.
+        let shown =
+            unsafe { IsWindowVisible(window) != 0 && GetWindow(window, GW_OWNER).is_null() };
+        if pids.contains(&pid) && shown {
             // SAFETY: posting a message to a window has no preconditions.
             unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
         }
