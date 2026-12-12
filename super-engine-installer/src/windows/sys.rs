@@ -8,15 +8,11 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
 use std::os::windows::ffi::OsStrExt as _;
-use std::os::windows::process::CommandExt as _;
 use std::path::Path;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, HANDLE_FLAG_INHERIT, HWND,
-    INVALID_HANDLE_VALUE, LPARAM, SetHandleInformation, WAIT_TIMEOUT,
-};
-use windows_sys::Win32::System::Console::{
-    GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -27,8 +23,9 @@ use windows_sys::Win32::System::Registry::{
     RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    CreateProcessW, OpenProcess, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, HWND_BROADCAST, IsWindowVisible,
@@ -395,44 +392,58 @@ pub fn close_windows(pids: &[u32]) {
     unsafe { EnumWindows(Some(each), &raw const pids as LPARAM) };
 }
 
-/// Keep this installer's own standard handles out of the programs it starts
-/// from now on. Windows hands a new program every handle marked inheritable,
-/// whatever it is given for its own output: a program that outlives this
-/// installer would hold the pipe the installer writes to open, and whoever
-/// reads it, a terminal's `| Out-Host` or the app's update, would wait for
-/// it to close until that program exits.
-fn keep_own_handles() {
-    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-        // SAFETY: no pointers; an invalid or null handle makes the call fail,
-        // which changes nothing.
-        unsafe {
-            let handle = GetStdHandle(which);
-            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
-                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
-            }
-        }
+/// Start `program` with `args` (already quoted for its command line) in
+/// `dir`, with `flags`, apart from this installer: no handle of this
+/// installer goes with it.
+///
+/// `std::process::Command` hands a new program every handle marked
+/// inheritable, whatever it is given for its own output. A program that
+/// outlives this installer would then hold open the pipes whoever started
+/// the installer reads its output from, a terminal's `| Out-Host` or the
+/// app's update, and they would wait for it to close until it exits.
+fn spawn_alone(program: &Path, args: &str, dir: &Path, flags: u32) -> io::Result<()> {
+    let mut command_line = wide(format!("\"{}\" {args}", program.display()));
+    let program = wide(program);
+    let dir = wide(dir);
+    // SAFETY: zeroed startup and process information are valid; `cb` is set.
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = u32::try_from(std::mem::size_of::<STARTUPINFOW>()).unwrap_or(0);
+    let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the strings are NUL-terminated and outlive the call; the
+    // command line is writable, as CreateProcessW requires; no handle is
+    // inherited.
+    let ok = unsafe {
+        CreateProcessW(
+            program.as_ptr(),
+            command_line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            flags,
+            std::ptr::null(),
+            dir.as_ptr(),
+            &raw const startup,
+            &raw mut info,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
     }
+    // SAFETY: both handles were just returned by CreateProcessW.
+    unsafe {
+        CloseHandle(info.hThread);
+        CloseHandle(info.hProcess);
+    }
+    Ok(())
 }
 
 /// Start `program` apart from this installer, so it outlives it.
 pub fn launch(program: &Path) -> bool {
-    keep_own_handles();
-    let start = |flags: u32| {
-        let mut command = std::process::Command::new(program);
-        if let Some(dir) = program.parent() {
-            command.current_dir(dir);
-        }
-        command
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(flags)
-            .spawn()
-    };
+    let dir = program.parent().unwrap_or(Path::new("."));
     // A job that does not allow breaking away refuses the start, which is
     // tried again without it.
-    start(DETACHED | NEW_GROUP | BREAKAWAY)
-        .or_else(|_| start(DETACHED | NEW_GROUP))
+    spawn_alone(program, "", dir, DETACHED | NEW_GROUP | BREAKAWAY)
+        .or_else(|_| spawn_alone(program, "", dir, DETACHED | NEW_GROUP))
         .is_ok()
 }
 
@@ -440,23 +451,17 @@ pub fn launch(program: &Path) -> bool {
 /// hidden command: Windows removes a running program's file only once it
 /// has exited.
 pub fn remove_after_exit(dir: &Path) {
-    keep_own_handles();
-    let line = format!(
+    let cmd = std::env::var_os("SystemRoot").map_or_else(
+        || Path::new(r"C:\Windows\System32\cmd.exe").to_path_buf(),
+        |root| Path::new(&root).join(r"System32\cmd.exe"),
+    );
+    let args = format!(
         "/d /c ping -n 3 127.0.0.1 >nul & rd /s /q \"{}\"",
         dir.display()
     );
-    let start = |flags: u32| {
-        std::process::Command::new("cmd.exe")
-            .raw_arg(&line)
-            .current_dir(std::env::temp_dir())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(flags)
-            .spawn()
-    };
-    if let Err(e) =
-        start(NO_WINDOW | NEW_GROUP | BREAKAWAY).or_else(|_| start(NO_WINDOW | NEW_GROUP))
+    let temp = std::env::temp_dir();
+    if let Err(e) = spawn_alone(&cmd, &args, &temp, NO_WINDOW | NEW_GROUP | BREAKAWAY)
+        .or_else(|_| spawn_alone(&cmd, &args, &temp, NO_WINDOW | NEW_GROUP))
     {
         log::warn!("could not remove {}: {e}", dir.display());
     }
