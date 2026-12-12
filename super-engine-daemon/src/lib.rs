@@ -15,6 +15,8 @@
 //! - [`download_stream`]: streaming a download to disk, hashing it on the
 //!   way.
 //! - [`events`]: the event bus, its core topics, and the `/events` stream.
+//! - [`realtime`]: the frames of a realtime session, whichever transport
+//!   carries them.
 //! - [`resource_management`]: the per-client connection cap and rate limit.
 //! - [`secrets`]: the daemon's secrets file, which holds the session tokens
 //!   and each backend's API keys.
@@ -61,6 +63,7 @@ pub mod model_slot;
 #[cfg(feature = "beeper")]
 mod num_cast;
 pub mod openapi;
+pub mod realtime;
 pub mod registry;
 pub mod resource_management;
 pub mod secrets;

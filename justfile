@@ -1,10 +1,12 @@
 # Windows runs each recipe with cmd.exe, so `just` needs no POSIX shell
-# there. Every recipe is one cargo command, which reads the same to both.
+# there. Every recipe is a plain cargo command, which reads the same to both.
 set windows-shell := ["cmd.exe", "/c"]
 
-# Clippy over the whole workspace, every feature on
+# Clippy over the whole workspace, every feature on, then the daemon with
+# only `subprocess`, which proves that build needs no `wasm`
 check *args:
     cargo clippy --all-features --workspace {{ args }} -- -W clippy::pedantic -D warnings -D unused_must_use
+    cargo clippy -p super-engine-daemon --no-default-features --features subprocess -- -W clippy::pedantic -D warnings -D unused_must_use
 
 # Check formatting without modifying files
 fmt-check:

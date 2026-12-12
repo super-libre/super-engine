@@ -233,8 +233,10 @@ pub struct Network {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(rename = "Capabilities"))]
 pub struct Capabilities<C> {
-    /// Opt into the realtime WebSocket import/export. wasm-only — a
-    /// `subprocess` backend declaring this is rejected at discovery.
+    /// Opt into realtime sessions. A WASM backend imports the realtime
+    /// interfaces; a subprocess backend serves the realtime route, where its
+    /// product's contract generation allows it, and is rejected at discovery
+    /// otherwise.
     /// Required for any model with `realtime = true`. Default `false`.
     #[serde(default)]
     pub websocket: bool,

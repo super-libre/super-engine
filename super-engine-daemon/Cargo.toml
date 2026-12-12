@@ -73,7 +73,8 @@
     tokio-util = "0.7"
     # The id a registry install is announced under.
     ulid = "1.2.1"
-    # The upstream WebSocket a realtime WASM backend opens.
+    # The upstream WebSocket a realtime WASM backend opens, and the session a
+    # realtime subprocess backend serves over its own socket.
     tokio-tungstenite = {
         version = "0.29.0",
         default-features = false,
@@ -130,7 +131,12 @@
     # The tones a daemon plays as audio cues. Needs an audio output library.
     beeper = ["dep:cpal"]
     # Run backends shipped as sandboxed native subprocesses.
-    subprocess = ["dep:bytes", "hyper/client"]
+    subprocess = [
+        "dep:bytes",
+        "dep:tokio-tungstenite",
+        "hyper/client",
+        "tokio-tungstenite/handshake",
+    ]
     # Run backends shipped as WASM components.
     wasm = [
         "dep:async-trait",
