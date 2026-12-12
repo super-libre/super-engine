@@ -23,6 +23,7 @@ static INSTALLER: Installer = Installer {
     }),
     retired: Retired::NONE,
     macos: None,
+    windows: None,
 };
 
 fn main() -> std::process::ExitCode {

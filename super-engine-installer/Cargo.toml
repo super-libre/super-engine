@@ -3,7 +3,7 @@
     version.workspace = true
     authors.workspace = true
     edition.workspace = true
-    description = "Installs and updates a product's release on Linux and macOS: the curl bootstrap, in-app updates and the root phase"
+    description = "Installs and updates a product's release on Linux, macOS and Windows: the curl bootstrap, in-app updates and the root phase"
     license.workspace = true
     repository.workspace = true
 
@@ -23,6 +23,15 @@
     tar = "0.4"
     thiserror.workspace = true
     tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+    windows-sys = { version = "0.61", features = [
+        "Win32_Foundation",
+        "Win32_System_Diagnostics_ToolHelp",
+        "Win32_System_Registry",
+        "Win32_System_Threading",
+        "Win32_UI_WindowsAndMessaging",
+    ] }
 
 [dev-dependencies]
     hex = "0.4"
