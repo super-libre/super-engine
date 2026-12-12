@@ -124,9 +124,20 @@ impl Home {
 /// directory (`/var/folders/xx/…/T/`) spends about 49 of them before a test
 /// adds anything, which leaves [`Builder::default_socket`]'s path a byte too
 /// long for the daemon to bind. `/tmp` is short on every Mac.
+///
+/// On Windows it is the temp directory resolved to its long spelling.
+/// `%TEMP%` can name a folder by its 8.3 short name (`C:\Users\RUNNER~1\...`
+/// on a GitHub runner). The daemon takes a runtime directory only under
+/// `%LOCALAPPDATA%`, which the system spells the long way, and compares the
+/// two as written: it would refuse the short one and serve its pipe from
+/// its fallback, while the test waited on the pipe named after the home.
 fn temp_base() -> PathBuf {
     if cfg!(target_os = "macos") {
         PathBuf::from("/tmp")
+    } else if cfg!(windows) {
+        let temp = std::env::temp_dir();
+        temp.canonicalize()
+            .map_or(temp, super_engine_protocol::runtime::plain_path)
     } else {
         std::env::temp_dir()
     }
@@ -529,6 +540,19 @@ pub fn shutdown(child: &mut Child) {
 mod tests {
     use super::*;
     use super_engine_protocol::test_product::TEST;
+
+    /// The daemon refuses a runtime directory not spelled under
+    /// `%LOCALAPPDATA%`'s long name, so a test home must not be under a
+    /// short 8.3 spelling of `%TEMP%`.
+    #[cfg(windows)]
+    #[test]
+    fn test_homes_are_under_the_long_spelling_of_the_temp_folder() {
+        let base = temp_base();
+        let resolved = super_engine_protocol::runtime::plain_path(
+            base.canonicalize().expect("the temp folder exists"),
+        );
+        assert_eq!(base, resolved);
+    }
 
     /// The home and the switches every test daemon starts with.
     #[test]
