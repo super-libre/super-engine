@@ -17,7 +17,7 @@ use tokio::fs;
 
 use crate::download_stream::{StreamError, stream_body_to_writer};
 use crate::registry::compat::{self, Selection};
-use crate::registry::kept;
+use crate::registry::{installed, kept};
 use super_engine_spec::verify::{
     MAX_MANIFEST_BYTES, sha256_matches, tar_budget_step, tar_entry_unsafe_reason, unpack_cap,
 };
@@ -384,13 +384,15 @@ where
     let dst = staging.clone();
     let kind = entry.kind.clone();
     let entrypoint = entry.entrypoint.clone();
-    tokio::task::spawn_blocking(move || copy_staged_backend(&src, &dst, &kind, &entrypoint))
-        .await
-        .map_err(|e| {
-            PipelineError::Io(std::io::Error::other(format!("copy join: {e}")))
-                .as_typed(P::Installing)
-        })?
-        .map_err(|e| PipelineError::Io(e).as_typed(P::Installing))?;
+    tokio::task::spawn_blocking(move || {
+        copy_staged_backend(&src, &dst, &kind, &entrypoint)?;
+        record_local_import(&dst, &kind)
+    })
+    .await
+    .map_err(|e| {
+        PipelineError::Io(std::io::Error::other(format!("copy join: {e}"))).as_typed(P::Installing)
+    })?
+    .map_err(|e| PipelineError::Io(e).as_typed(P::Installing))?;
 
     (p.on_progress)(P::Installing, None);
     let final_path = p
@@ -479,6 +481,22 @@ fn copy_staged_backend(
             std::fs::create_dir_all(parent)?;
         }
         std::fs::copy(&from, &to)?;
+    }
+    Ok(())
+}
+
+/// Record the build a local import copied into `dst`, when its `build.json`
+/// says which one it is. That wins over an `installed.json` the folder
+/// carried, left there by an earlier install.
+///
+/// Read from the copy, so the record describes what was installed even if the
+/// folder changed since it was checked. A `wasm` backend has one build, and
+/// its `build.json` is not copied.
+fn record_local_import(dst: &Path, kind: &str) -> std::io::Result<()> {
+    if kind == "subprocess"
+        && let Some(build) = installed::read_build(dst)?
+    {
+        installed::write(dst, &build)?;
     }
     Ok(())
 }
@@ -1401,6 +1419,131 @@ supported_devices = ["cpu"]
             std::fs::read(out.join(crate::registry::installed::RECORD_FILE)).unwrap(),
             record
         );
+    }
+
+    /// `build.json` is what the build says about itself, so it wins over a
+    /// record left in the folder by an earlier install. With no `build.json`
+    /// that record is carried forward.
+    #[test]
+    fn subprocess_import_records_what_build_json_says() {
+        let src = staged_checkout();
+        let dst = tempfile::tempdir().unwrap();
+        let out = dst.path().join("out");
+        let import = || {
+            copy_staged_backend(src.path(), &out, "subprocess", "y.wasm").unwrap();
+            record_local_import(&out, "subprocess").unwrap();
+            installed::read(&out).map(|record| record.selected)
+        };
+        assert_eq!(import(), None);
+
+        std::fs::write(
+            src.path().join(crate::registry::installed::RECORD_FILE),
+            br#"{"selected":{"target":"x86_64-unknown-linux-gnu","accel":"vulkan"}}"#,
+        )
+        .unwrap();
+        assert_eq!(import().unwrap().accel, ["vulkan"]);
+
+        std::fs::write(
+            src.path().join("build.json"),
+            br#"{ "target": "x86_64-unknown-linux-gnu", "accel": "cuda", "cuda_major": 13 }"#,
+        )
+        .unwrap();
+        let selected = import().unwrap();
+        assert_eq!(selected.target, "x86_64-unknown-linux-gnu");
+        assert_eq!(selected.accel, ["cuda"]);
+        assert_eq!(selected.cuda_major, Some(13));
+    }
+
+    /// The file can change between the check and the copy, so the copy is held
+    /// to the same rules.
+    #[test]
+    fn subprocess_import_rejects_an_unusable_build_json() {
+        let src = staged_checkout();
+        std::fs::write(
+            src.path().join("build.json"),
+            br#"{ "target": "t", "accel": "opencl" }"#,
+        )
+        .unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let out = dst.path().join("out");
+        copy_staged_backend(src.path(), &out, "subprocess", "y.wasm").unwrap();
+        let err = record_local_import(&out, "subprocess").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn wasm_import_ignores_build_json() {
+        let src = staged_checkout();
+        std::fs::write(
+            src.path().join("build.json"),
+            br#"{ "target": "t", "accel": "cuda" }"#,
+        )
+        .unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let out = dst.path().join("out");
+        copy_staged_backend(src.path(), &out, "wasm", "y.wasm").unwrap();
+        record_local_import(&out, "wasm").unwrap();
+
+        assert!(!out.join("build.json").exists());
+        assert!(installed::read(&out).is_none());
+    }
+
+    /// A folder installed over an earlier install leaves nothing of the old
+    /// record, and a saved choice the new build cannot run is not used.
+    #[tokio::test]
+    async fn run_local_replaces_the_record_of_the_build_it_replaces() {
+        let root = tempfile::tempdir().unwrap();
+        let staged = root.path().join("staged");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(
+            staged.join("backend.toml"),
+            r#"
+[backend]
+source = "github.com/x/y"
+name = "Y"
+version = "1.0.0"
+kind = "subprocess"
+entrypoint = "y"
+contract = "v1"
+description = "Test backend."
+"#,
+        )
+        .unwrap();
+        let exe = super_engine_spec::manifest::entrypoint_file_name("y", cfg!(windows));
+        std::fs::write(staged.join(&*exe), b"#!/bin/sh\n").unwrap();
+
+        let backends_dir = root.path().join("backends");
+        let pipeline = Pipeline {
+            backends_dir: backends_dir.clone(),
+            cache_dir: root.path().join("cache"),
+            http: reqwest::Client::new(),
+            on_progress: Arc::new(|_, _| {}),
+        };
+        let offered = ["cuda".to_string(), "vulkan".to_string()];
+        // What a model set to "cuda" runs on once the folder is installed.
+        let install = async || {
+            let entry = crate::registry::local_dir::resolve::<TestProduct>(&staged).unwrap();
+            run_local::<TestProduct, _>(&pipeline, &entry, &staged)
+                .await
+                .unwrap();
+            let accel = installed::read(&backends_dir.join("y"))
+                .map(|record| record.selected.accel)
+                .unwrap_or_default();
+            crate::devices::effective_framework(Some("cuda"), &offered, &accel)
+        };
+
+        for framework in ["cuda", "vulkan"] {
+            std::fs::write(
+                staged.join("build.json"),
+                format!(r#"{{ "target": "x86_64-unknown-linux-gnu", "accel": "{framework}" }}"#),
+            )
+            .unwrap();
+            assert_eq!(install().await.as_deref(), Some(framework));
+        }
+
+        // With no record the backend is taken at its word again.
+        std::fs::remove_file(staged.join("build.json")).unwrap();
+        assert_eq!(install().await.as_deref(), Some("cuda"));
     }
 
     /// A subprocess executable may need siblings no manifest field declares, so

@@ -14,7 +14,7 @@ use std::path::Path;
 use thiserror::Error;
 
 use super_engine_spec::index::{IndexAssets, IndexBackend, id_from_source};
-use super_engine_spec::manifest::Manifest;
+use super_engine_spec::manifest::{Kind, Manifest};
 use super_engine_spec::product::Product;
 
 #[derive(Debug, Error)]
@@ -35,6 +35,8 @@ pub enum ResolveError {
     Manifest(#[from] anyhow::Error),
     #[error("backend.toml `source = {0:?}` yields an unsafe install id")]
     UnsafeId(String),
+    #[error("build.json: {0}")]
+    Build(std::io::Error),
 }
 
 /// Read `<local_path>/backend.toml`, validate it, and synthesize an
@@ -44,7 +46,8 @@ pub enum ResolveError {
 /// # Errors
 /// Returns a [`ResolveError`] when the path is missing, not a directory,
 /// has no `backend.toml`, does not contain the file `[backend].entrypoint`
-/// names, or the manifest fails to parse or validate.
+/// names, or the manifest fails to parse or validate, or when a subprocess
+/// backend's `build.json` cannot be used.
 pub fn resolve<P: Product>(local_path: &Path) -> Result<IndexBackend<P::IndexModel>, ResolveError> {
     if !local_path.is_absolute() {
         return Err(ResolveError::NotAbsolute(local_path.display().to_string()));
@@ -75,6 +78,12 @@ pub fn resolve<P: Product>(local_path: &Path) -> Result<IndexBackend<P::IndexMod
             super_engine_spec::manifest::entrypoint_file_name(&m.backend.entrypoint, cfg!(windows))
                 .into_owned(),
         ));
+    }
+
+    // Checked here so a preview refuses the folder too. The install reads the
+    // copy it made, through the same check.
+    if m.backend.kind == Kind::Subprocess {
+        crate::registry::installed::read_build(local_path).map_err(ResolveError::Build)?;
     }
 
     let id = id_from_source(&m.backend.source);
@@ -216,6 +225,81 @@ description = "Test backend."
         fs::create_dir(dir.path().join("y.wasm")).unwrap();
         let err = resolve(dir.path()).unwrap_err();
         assert!(matches!(err, ResolveError::NoEntrypoint(..)));
+    }
+
+    /// A staged subprocess backend, with `build_json` beside its manifest.
+    fn subprocess_dir(build_json: &str) -> tempfile::TempDir {
+        let manifest = MIN_MANIFEST
+            .replace("\"wasm\"", "\"subprocess\"")
+            .replace("y.wasm", "y");
+        let exe = super_engine_spec::manifest::entrypoint_file_name("y", cfg!(windows));
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("backend.toml"), manifest).unwrap();
+        fs::write(dir.path().join(&*exe), [0u8; 4]).unwrap();
+        fs::write(dir.path().join("build.json"), build_json).unwrap();
+        dir
+    }
+
+    #[test]
+    fn accepts_a_build_json_naming_one_framework_or_several() {
+        for accel in [r#""vulkan""#, r#"["cuda", "cpu"]"#] {
+            let dir = subprocess_dir(&format!(
+                r#"{{ "target": "x86_64-unknown-linux-gnu", "accel": {accel} }}"#
+            ));
+            assert!(resolve(dir.path()).is_ok(), "{accel}");
+        }
+    }
+
+    /// The operator reads the message in the app, so it names the file and
+    /// what is wrong in it.
+    #[test]
+    fn rejects_a_build_json_it_cannot_use() {
+        for (build_json, message) in [
+            ("not json", "build.json: expected ident at line 1 column 2"),
+            (
+                r#"{ "target": "t" }"#,
+                "build.json: missing field `accel` at line 1 column 17",
+            ),
+            (
+                r#"{ "target": "t", "accel": [] }"#,
+                "build.json: `accel` is empty, so it names no framework the build runs on",
+            ),
+            (
+                r#"{ "target": "t", "accel": ["cuda", "opencl"] }"#,
+                "build.json: `accel` names `opencl`, which is not one of cpu, cuda, rocm, metal or vulkan",
+            ),
+        ] {
+            let dir = subprocess_dir(build_json);
+            let err = resolve(dir.path()).expect_err(build_json);
+            assert_eq!(err.to_string(), message);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_a_symlinked_build_json() {
+        let dir = subprocess_dir(r#"{ "target": "t", "accel": "cuda" }"#);
+        let link = dir.path().join("build.json");
+        fs::rename(&link, dir.path().join("elsewhere.json")).unwrap();
+        std::os::unix::fs::symlink("elsewhere.json", &link).unwrap();
+        let err = resolve(dir.path()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "build.json: refusing to import symlink entry: {}",
+                link.display()
+            )
+        );
+    }
+
+    /// A wasm component has one build, so the file has nothing to say about it.
+    #[test]
+    fn a_wasm_backend_ignores_build_json() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("backend.toml"), MIN_MANIFEST).unwrap();
+        fs::write(dir.path().join("y.wasm"), [0u8; 4]).unwrap();
+        fs::write(dir.path().join("build.json"), "not json").unwrap();
+        assert!(resolve(dir.path()).is_ok());
     }
 
     #[test]

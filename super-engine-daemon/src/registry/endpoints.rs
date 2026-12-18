@@ -386,7 +386,8 @@ fn compatibility<M>(entry: &IndexBackend<M>, sel: &Selection) -> Compatibility {
 
 /// The framework the installed build of the backend serving `source` runs on,
 /// from its install record: the first it declares that is not the CPU, or
-/// the CPU for a CPU build. `None` with no record, as for a local import.
+/// the CPU for a CPU build. `None` with no record, as for a local import that
+/// has no `build.json`.
 fn installed_accel_for_source<P: Product>(
     backends: &[DiscoveredBackend<P>],
     source: &str,
@@ -687,7 +688,7 @@ fn local_dir_error(e: &local_dir::ResolveError) -> (StatusCode, &'static str) {
         | ResolveError::NoManifest(_)
         | ResolveError::NoEntrypoint(..) => (StatusCode::NOT_FOUND, "not_found"),
         ResolveError::NotADirectory(_) => (StatusCode::UNPROCESSABLE_ENTITY, "bad_local_path"),
-        ResolveError::Manifest(_) | ResolveError::UnsafeId(_) => {
+        ResolveError::Manifest(_) | ResolveError::UnsafeId(_) | ResolveError::Build(_) => {
             (StatusCode::UNPROCESSABLE_ENTITY, "manifest_invalid")
         }
     }

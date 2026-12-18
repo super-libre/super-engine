@@ -11,11 +11,19 @@
 //! offer a GPU that cannot be used.
 
 use serde::{Deserialize, Serialize};
+use std::io::{Error, ErrorKind};
 use std::path::Path;
+use super_engine_spec::manifest::Accel;
 use super_engine_spec::registry::SelectedAsset;
 
 /// Filename inside the backend directory. Sits beside `backend.toml`.
 pub const RECORD_FILE: &str = "installed.json";
+
+/// What a subprocess build staged in a folder says about itself: a
+/// [`SelectedAsset`], written beside `backend.toml` by the step that builds
+/// it. An install from a folder has no selection of its own to record, so it
+/// records this one.
+pub const BUILD_FILE: &str = "build.json";
 
 /// What the install pipeline recorded about this backend directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,14 +53,52 @@ pub fn write(dir: &Path, asset: &SelectedAsset) -> std::io::Result<()> {
 /// Read the record, or `None` when there is none to read.
 ///
 /// `None` is a normal answer, not an error: a backend imported from a local
-/// directory never had a selection, and a backend installed before this record
-/// existed has no file. Both fall back to the manifest's declared devices. A
-/// malformed file reads as absent for the same reason — a corrupt record must
-/// not take a working backend out of the catalog.
+/// directory with no [`BUILD_FILE`] never had a selection, and a backend
+/// installed before this record existed has no file. Both fall back to the
+/// manifest's declared devices. A malformed file reads as absent for the same
+/// reason — a corrupt record must not take a working backend out of the
+/// catalog.
 #[must_use]
 pub fn read(dir: &Path) -> Option<Record> {
     let text = std::fs::read_to_string(dir.join(RECORD_FILE)).ok()?;
     serde_json::from_str(&text).ok()
+}
+
+/// Read the [`BUILD_FILE`] in `dir`, or `None` when there is none.
+///
+/// Unlike a record, which the daemon wrote, this file is the backend
+/// author's: one that cannot be used is an error they can fix.
+///
+/// # Errors
+/// Returns an `io::Error` if the file is a symlink or cannot be read, does
+/// not parse, or its `accel` is empty or names an unknown framework.
+pub fn read_build(dir: &Path) -> std::io::Result<Option<SelectedAsset>> {
+    let invalid = |message: String| Error::new(ErrorKind::InvalidData, message);
+    let path = dir.join(BUILD_FILE);
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // The policy of the copy that follows, said before anything is copied.
+    if meta.file_type().is_symlink() {
+        return Err(invalid(format!(
+            "refusing to import symlink entry: {}",
+            path.display()
+        )));
+    }
+    let build: SelectedAsset = serde_json::from_slice(&std::fs::read(&path)?)?;
+    if build.accel.is_empty() {
+        return Err(invalid(
+            "`accel` is empty, so it names no framework the build runs on".into(),
+        ));
+    }
+    if let Some(unknown) = build.accel.iter().find(|a| a.parse::<Accel>().is_err()) {
+        return Err(invalid(format!(
+            "`accel` names `{unknown}`, which is not one of cpu, cuda, rocm, metal or vulkan"
+        )));
+    }
+    Ok(Some(build))
 }
 
 #[cfg(test)]
