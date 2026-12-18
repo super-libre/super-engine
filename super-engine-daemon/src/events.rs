@@ -654,6 +654,9 @@ fn spawn_topic_forwarder<R: TopicReceiver>(
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break,
+                // The client left: its receiver goes now, since a product may
+                // work only while someone subscribes.
+                () = tx.closed() => break,
                 res = rx.recv_json_str() => {
                     match res {
                         Ok((name, payload)) => {
@@ -1126,5 +1129,33 @@ mod stream_tests {
         let first = frames.next().await.expect("a frame").expect("readable");
         let first = String::from_utf8_lossy(&first);
         assert!(first.starts_with("event: subscribed\n"), "{first}");
+    }
+
+    /// A subscription ends when its client leaves, not at the next event or
+    /// keepalive: a product may work only while someone subscribes.
+    #[tokio::test]
+    async fn a_client_that_leaves_ends_its_subscription_at_once() {
+        let source = ReadySource::default();
+        let tokens = TokenStore::default();
+        let response = stream(
+            &source,
+            Some("chime"),
+            Some(ctx(&["chime_events"])),
+            None,
+            &tokens,
+        );
+        let mut frames = response.into_body().into_data_stream();
+        // The acknowledgement and the one event, so nothing is left to send.
+        let _ = frames.next().await;
+        let _ = frames.next().await;
+        drop(frames);
+        let ended = async {
+            while source.alive.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), ended)
+            .await
+            .expect("the subscription ends well before the 30 s keepalive");
     }
 }
