@@ -777,8 +777,33 @@ pub async fn preview<H: RegistryHost>(
         &PreviewResponse::<Backend<H>> {
             backend: map_entry(&entry, compatibility, installed, from_folder),
             warning: unverified_source(&body),
+            runs_on: preview_runs_on(registry, &body, &entry).await,
         },
     )
+}
+
+/// The frameworks `entry` would run on once installed: what the build in the
+/// folder says of itself, or the frameworks the listing would give a release.
+async fn preview_runs_on<H: RegistryHost>(
+    registry: &Registry<H>,
+    body: &InstallBody,
+    entry: &Entry<H>,
+) -> Vec<String> {
+    if entry.kind != "subprocess" {
+        return Vec::new();
+    }
+    if let Some(folder) = &body.local_path {
+        // Resolving the folder refused a `build.json` that cannot be used.
+        let build = super::installed::read_build(Path::new(folder));
+        return build.ok().flatten().map_or_default(|b| b.accel);
+    }
+    let daemon = registry.host.daemon();
+    let backends_dir = registry.host.backends_dir().await;
+    builds::<H::Product>(&daemon, &host::detect(), entry, &backends_dir)
+        .await
+        .into_iter()
+        .map(|build| build.accel)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------

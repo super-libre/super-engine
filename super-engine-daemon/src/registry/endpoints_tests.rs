@@ -616,6 +616,79 @@ description = "Test backend."
     .unwrap();
 }
 
+/// A preview of a folder names what its build runs on, as its `build.json`
+/// says, and what an install of it would record. A folder with none says
+/// nothing.
+#[tokio::test]
+async fn a_preview_of_a_folder_names_what_its_build_runs_on() {
+    let root = tempfile::tempdir().unwrap();
+    let staged = root.path().join("staged");
+    stage_backend(&staged);
+    let registry = registry_at(TestHost::new(root.path()), UNREACHABLE, root.path());
+    let body = || install_body(None, None, staged.to_str());
+
+    let (status, v) = body_of(preview(&registry, body()).await).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(v.get("runs_on").is_none(), "{v}");
+
+    std::fs::write(
+        staged.join("build.json"),
+        r#"{ "target": "x86_64-unknown-linux-gnu", "accel": ["cuda", "cpu"] }"#,
+    )
+    .unwrap();
+    let (status, v) = body_of(preview(&registry, body()).await).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["runs_on"], serde_json::json!(["cuda", "cpu"]), "{v}");
+}
+
+/// A preview of a release names the frameworks this host can run a build of
+/// it on, and leaves out a build for another machine. A WASM backend has one
+/// build, and no framework to name.
+#[tokio::test]
+async fn a_preview_of_a_release_names_the_frameworks_this_host_can_run() {
+    let build = |target: &str, accel: &str| {
+        serde_json::from_value(serde_json::json!({
+            "target": target, "accel": accel, "size": 1,
+            "url": format!("{UNREACHABLE}/thing.tar.gz"), "sha256": "0".repeat(64),
+        }))
+        .expect("a build")
+    };
+    let mut native = wasm_entry("github.com/x/native", "0.1.0", false);
+    native.kind = "subprocess".to_owned();
+    native.assets.subprocess = vec![
+        build("another-machine", "vulkan"),
+        build(&host::detect().target_triple, "cpu"),
+    ];
+    let mut server = mockito::Server::new_async().await;
+    let index = Index {
+        schema_version: 1,
+        generated_at: "2026-09-24T00:00:00Z".to_owned(),
+        min_client: "0.1.0".to_owned(),
+        backends: vec![native, wasm_entry("github.com/x/thing", "0.2.0", true)],
+    };
+    server
+        .mock("GET", "/index.json")
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::to_string(&index).unwrap())
+        .create_async()
+        .await;
+    let root = tempfile::tempdir().unwrap();
+    let registry = registry_at(
+        TestHost::new(root.path()),
+        &format!("{}/index.json", server.url()),
+        root.path(),
+    );
+
+    let body = install_body(Some("github.com/x/native"), None, None);
+    let (status, v) = body_of(preview(&registry, body).await).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["runs_on"], serde_json::json!(["cpu"]), "{v}");
+
+    let body = install_body(Some("github.com/x/thing"), None, None);
+    let (_, v) = body_of(preview(&registry, body).await).await;
+    assert!(v.get("runs_on").is_none(), "{v}");
+}
+
 /// A local import, end to end: accepted with its warning, installed in the
 /// background, announced, rescanned, and its claim released.
 #[tokio::test]

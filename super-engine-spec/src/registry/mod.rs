@@ -200,6 +200,13 @@ pub struct PreviewResponse<Backend> {
     /// install response carries it. `None` for a registry `source`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// The frameworks the backend would run on once installed: for a folder,
+    /// those its `build.json` lists; for a release, those this machine can
+    /// run a build of it on, best first. Absent when there is nothing to
+    /// name: a folder with no `build.json`, a release with no build for this
+    /// machine, a WASM backend, and a daemon older than the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs_on: Vec<String>,
 }
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
