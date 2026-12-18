@@ -209,6 +209,9 @@ trait Supervise: Send + Sync {
     /// Stop the backend, awaiting its exit. Dropping the handle stops it too,
     /// blocking.
     fn stop(&mut self) -> BoxFuture<'_, ()>;
+    /// The backend's own process while it runs, see
+    /// [`SubprocessBackend::pid`].
+    fn pid(&self) -> Option<u32>;
     /// Whether process `pid` may serve the backend's pipe: the backend, one
     /// it started, or the daemon, which made the first instance. Windows asks
     /// it of each connection, since another program of this user could make
@@ -242,6 +245,10 @@ impl Supervise for Supervisor {
 
     fn stop(&mut self) -> BoxFuture<'_, ()> {
         Box::pin(Supervisor::stop(self))
+    }
+
+    fn pid(&self) -> Option<u32> {
+        Supervisor::pid(self)
     }
 
     #[cfg(windows)]
@@ -667,6 +674,15 @@ impl SubprocessBackend {
     #[must_use]
     pub fn label(&self) -> &str {
         self.supervisor.label()
+    }
+
+    /// The backend's own process while it runs, for a product that measures
+    /// what it uses. Not a wrapper around it, such as `systemd-run`.
+    ///
+    /// `None` once the process has exited.
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        self.supervisor.pid()
     }
 
     /// Recent backend output, for a diagnostic.

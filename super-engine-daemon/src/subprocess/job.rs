@@ -185,6 +185,15 @@ impl Jobbed {
         &self.label
     }
 
+    /// The backend's process, while it runs. The handle held here keeps its
+    /// id from being handed out again.
+    pub(super) fn pid(&self) -> Option<u32> {
+        self.process
+            .as_ref()
+            .filter(|p| p.wait(std::time::Duration::ZERO).is_none())
+            .map(ContainedProcess::pid)
+    }
+
     /// The backend's last lines of output, and its exit code when it has
     /// exited: a backend the sandbox stops before `main` writes nothing, and
     /// its code (`0xC0000135`, a DLL it cannot open, say) is then all there

@@ -168,6 +168,9 @@ fn owner() -> Result<String> {
 /// unit's name — everything is done by asking systemd about that name.
 pub(super) struct Unit {
     name: String,
+    /// The backend's process and when it started, as [`verify_confined`] saw
+    /// it. `None` when it had exited by then.
+    process: Option<(u32, u64)>,
     /// Set once the unit has been stopped, so the synchronous `Drop` after an
     /// awaited [`Self::stop`] does not spend a `systemctl` round-trip
     /// stopping something already gone — and warn, since a second stop fails
@@ -205,6 +208,14 @@ impl Unit {
     /// The unit name, for log lines and error messages.
     pub(super) fn label(&self) -> &str {
         &self.name
+    }
+
+    /// The backend's process, while it runs. systemd executes the binary
+    /// itself, so a unit's main process is the backend.
+    pub(super) fn pid(&self) -> Option<u32> {
+        self.process
+            .filter(|&(pid, start)| is_running(pid, start))
+            .map(|(pid, _)| pid)
     }
 
     /// Recent backend output, for a diagnostic.
@@ -368,12 +379,14 @@ pub(super) async fn spawn_sandboxed(s: &Sandbox<'_>) -> Result<Unit> {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let spawned = Unit {
+    let mut spawned = Unit {
         name: unit,
+        process: None,
         stopped: false,
     };
     // On a failure, `spawned` drops here, which stops the unit.
-    verify_confined(&spawned.name).await?;
+    let pid = verify_confined(&spawned.name).await?;
+    spawned.process = pid.and_then(|pid| Some((pid, start_time(pid)?)));
     info!("spawned sandboxed backend unit {}", spawned.name);
     Ok(spawned)
 }
@@ -387,7 +400,9 @@ pub(super) async fn spawn_sandboxed(s: &Sandbox<'_>) -> Result<Unit> {
 /// backend would run with the network and a writable home. So the unit's
 /// process must be in a network namespace and a mount namespace that are
 /// not the daemon's own, or it is stopped and the start fails.
-async fn verify_confined(unit: &str) -> Result<()> {
+///
+/// Returns that process, or `None` when it has exited already.
+async fn verify_confined(unit: &str) -> Result<Option<u32>> {
     let main_pid = tokio::process::Command::new("systemctl")
         .args(["--user", "show", "-p", "MainPID", "--value", unit])
         .output()
@@ -400,7 +415,7 @@ async fn verify_confined(unit: &str) -> Result<()> {
     if pid == 0 {
         // It has exited already, and runs nothing to confine. The wait for
         // its first answer reports that, with its log.
-        return Ok(());
+        return Ok(None);
     }
     for namespace in ["net", "mnt"] {
         if same_namespace(namespace, pid)? {
@@ -413,7 +428,7 @@ async fn verify_confined(unit: &str) -> Result<()> {
             );
         }
     }
-    Ok(())
+    Ok(Some(pid))
 }
 
 /// Whether process `pid` is in this process's `namespace` (`net`, `mnt`).
@@ -550,10 +565,42 @@ fn hardening_params(
 
 #[cfg(test)]
 mod orphan_tests {
-    use super::{is_orphaned_unit, is_running, owner, start_time};
+    use super::{Unit, is_orphaned_unit, is_running, owner, start_time};
 
     const DEAD: fn(u32, u64) -> bool = |_, _| false;
     const LIVE: fn(u32, u64) -> bool = |_, _| true;
+
+    /// A unit of this test's own process, which no `systemctl` is asked about.
+    fn unit(process: Option<(u32, u64)>) -> Unit {
+        Unit {
+            name: "super-test-backend-pid".to_string(),
+            process,
+            stopped: true,
+        }
+    }
+
+    /// A product measures the process it is told, so one that exited, or a
+    /// process that has its id since, must not be named.
+    #[test]
+    fn a_backends_process_is_named_only_while_it_runs() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("a process");
+        let pid = child.id();
+        let start = start_time(pid).expect("it runs");
+        let backend = unit(Some((pid, start)));
+        assert_eq!(backend.pid(), Some(pid));
+        assert_eq!(
+            unit(Some((pid, start + 1))).pid(),
+            None,
+            "another process has the id now"
+        );
+        child.kill().expect("it stops");
+        child.wait().expect("it exits");
+        assert_eq!(backend.pid(), None, "it has exited");
+        assert_eq!(unit(None).pid(), None);
+    }
 
     /// The sweep exists for units a dead daemon left holding a model.
     #[test]

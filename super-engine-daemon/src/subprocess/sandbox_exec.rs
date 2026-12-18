@@ -57,6 +57,8 @@ pub(super) struct Sandboxed {
     /// Process *group* id — the child is made a group leader at spawn so
     /// teardown reaches anything it forked, not just `sandbox-exec` itself.
     pgid: i32,
+    /// The backend's binary, which [`Self::pid`] checks the process runs.
+    binary: PathBuf,
     /// Where the child's stdout and stderr are pointed.
     log_path: PathBuf,
     /// The pid file that lets a *future* daemon find this process if this one
@@ -150,6 +152,7 @@ pub(super) async fn spawn_sandboxed(s: &Sandbox<'_>) -> Result<Sandboxed> {
         label: label.to_string(),
         child: Some(child),
         pgid: group,
+        binary: s.binary.to_path_buf(),
         log_path,
         pid_path,
         tmp_dir,
@@ -160,6 +163,17 @@ impl Sandboxed {
     /// The instance name, for log lines and error messages.
     pub(super) fn label(&self) -> &str {
         &self.label
+    }
+
+    /// The backend's process, while it runs. The daemon starts
+    /// `sandbox-exec`, so the pid counts only once its executable is the
+    /// backend's binary, as [`sweep_orphans`] checks too.
+    pub(super) fn pid(&self) -> Option<u32> {
+        self.child.as_ref()?;
+        let exe = exe_of(self.pgid)?;
+        (exe == self.binary)
+            .then(|| u32::try_from(self.pgid).ok())
+            .flatten()
     }
 
     /// Recent backend output, for a diagnostic.
