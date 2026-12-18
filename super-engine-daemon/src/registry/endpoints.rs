@@ -292,6 +292,7 @@ pub async fn list<H: RegistryHost>(registry: &Registry<H>, query: &ListQuery) ->
             entry,
             compatibility,
             installed_version_for_source(&backends, &entry.source),
+            local_path_for_source(&backends, &entry.source).is_some(),
         );
         listed.builds = builds::<H::Product>(&daemon, &host, entry, &backends_dir).await;
         result.push(listed);
@@ -386,8 +387,8 @@ fn compatibility<M>(entry: &IndexBackend<M>, sel: &Selection) -> Compatibility {
 
 /// The framework the installed build of the backend serving `source` runs on,
 /// from its install record: the first it declares that is not the CPU, or
-/// the CPU for a CPU build. `None` with no record, as for a local import that
-/// has no `build.json`.
+/// the CPU for a CPU build. `None` when no record names one, as for a local
+/// import with no `build.json`.
 fn installed_accel_for_source<P: Product>(
     backends: &[DiscoveredBackend<P>],
     source: &str,
@@ -405,6 +406,19 @@ fn installed_accel_for_source<P: Product>(
         .copied()
         .find(|a| *a != Accel::Cpu)
         .or_else(|| accels.first().copied())
+}
+
+/// The folder the backend serving `source` was installed from, or `None` when
+/// it came from anywhere else or is not installed.
+///
+/// The build is the user's own, so nothing offers to replace it with a
+/// published one. Installing the `source` does, for a user who asks for it.
+fn local_path_for_source<P: Product>(
+    backends: &[DiscoveredBackend<P>],
+    source: &str,
+) -> Option<PathBuf> {
+    let b = backends.iter().find(|b| b.source == source)?;
+    super::installed::read(&b.dir)?.local_path
 }
 
 /// The installed version of the backend serving `source`, or `None` when no
@@ -449,11 +463,13 @@ fn update_available(installed: Option<&str>, index_version: &str, compatible: bo
         && installed.is_some_and(|i| super_engine_spec::version::update_available(i, index_version))
 }
 
-/// `entry` as the listing shows it.
+/// `entry` as the listing shows it. A backend installed `from_folder` has no
+/// update on offer: it would replace the user's own build.
 fn map_entry<M: Clone>(
     entry: &IndexBackend<M>,
     compatibility: Compatibility,
     installed_version: Option<String>,
+    from_folder: bool,
 ) -> RegistryBackend<RegistryModel<M>> {
     RegistryBackend {
         id: entry.id.clone(),
@@ -485,11 +501,12 @@ fn map_entry<M: Clone>(
             .collect(),
         secrets: entry.secrets.clone(),
         options: entry.options.clone(),
-        update_available: update_available(
-            installed_version.as_deref(),
-            &entry.version,
-            compatibility.compatible,
-        ),
+        update_available: !from_folder
+            && update_available(
+                installed_version.as_deref(),
+                &entry.version,
+                compatibility.compatible,
+            ),
         compatibility,
         installed_version,
         index_stale: entry.index_stale.clone(),
@@ -747,15 +764,18 @@ pub async fn preview<H: RegistryHost>(
         compatibility(&entry, &sel)
     };
 
-    let installed = {
+    let (installed, from_folder) = {
         let backends = registry.host.backends().read().await;
-        installed_version_for_source(&backends, &entry.source)
+        (
+            installed_version_for_source(&backends, &entry.source),
+            local_path_for_source(&backends, &entry.source).is_some(),
+        )
     };
 
     json(
         StatusCode::OK,
         &PreviewResponse::<Backend<H>> {
-            backend: map_entry(&entry, compatibility, installed),
+            backend: map_entry(&entry, compatibility, installed, from_folder),
             warning: unverified_source(&body),
         },
     )
@@ -940,6 +960,9 @@ pub async fn install<H: RegistryHost>(
 /// Only a strictly newer semver is an upgrade: anything else answers `200`
 /// with `noop` and no `install_id`. An upgrade answers `202`, and follows on
 /// the `registry_install` topic like an install.
+///
+/// A backend installed from a folder is refused with `409
+/// installed_from_folder`: an update would replace the user's own build.
 pub async fn update<H: RegistryHost>(
     registry: &Registry<H>,
     body: Option<Json<UpdateBody>>,
@@ -967,11 +990,12 @@ pub async fn update<H: RegistryHost>(
     };
     // Matched by `source`, the same key the listing uses to decide
     // `update_available`, and the same helper, so the two never drift.
-    let (installed, installed_accel) = {
+    let (installed, installed_accel, local_path) = {
         let backends = registry.host.backends().read().await;
         (
             installed_version_for_source(&backends, &entry.source),
             installed_accel_for_source(&backends, &entry.source),
+            local_path_for_source(&backends, &entry.source),
         )
     };
     let Some(from_version) = installed else {
@@ -981,6 +1005,19 @@ pub async fn update<H: RegistryHost>(
             &format!("No installed backend has the source `{}`.", entry.source),
         );
     };
+
+    if let Some(folder) = local_path {
+        return error_with_message(
+            StatusCode::CONFLICT,
+            "installed_from_folder",
+            &format!(
+                "{} was installed from the folder {}. Install that folder again to update it, or install {} from the registry to replace it.",
+                entry.name,
+                folder.display(),
+                entry.name
+            ),
+        );
+    }
 
     // String equality would treat any different string as an update, so an
     // older or reformatted index version would "update" into a downgrade.

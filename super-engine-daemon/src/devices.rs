@@ -75,9 +75,14 @@ pub fn host_available_devices(host: &Host) -> Vec<String> {
 ///
 /// A backend whose manifest names no builds has only what is on disk: the
 /// frameworks its install record names that the host has. A WASM component
-/// runs on the CPU. With no record at all (a directory imported by hand)
-/// nothing says what the build carries, so the backend is taken at its word
-/// and offered every framework the host has; a load it cannot do falls back.
+/// runs on the CPU. With no framework on record (a folder installed with no
+/// `build.json`) nothing says what the build carries, so the backend is taken
+/// at its word and offered every framework the host has; a load it cannot do
+/// falls back.
+///
+/// For a backend installed from a folder, pass no `assets`: the builds its
+/// `backend.toml` names are the registry's, and installing one would replace
+/// the user's own.
 #[must_use]
 pub fn backend_frameworks(
     host: &Host,
@@ -135,8 +140,9 @@ pub fn backend_available_devices(per_model: impl IntoIterator<Item = Vec<String>
 /// `["cuda", "cpu"]` and moves to the CPU at once; Qwen's declares `cuda`
 /// alone and has no CPU path.
 ///
-/// An install with no record (a local import, or a WASM component, whose
-/// record names a transport) is taken at its word: there is no other build to
+/// An install whose record names no framework (a local import with no
+/// `build.json`, or a WASM component, whose record names a transport) is
+/// taken at its word: there is no other build to
 /// install, and the backend says at load what it can do.
 #[must_use]
 pub fn build_installed(framework: &str, installed_accel: &[String]) -> bool {
@@ -487,6 +493,24 @@ mod tests {
             backend_frameworks(&nvidia_host(), &[], &[]),
             strings(&["cuda", "vulkan", "cpu"]),
             "no record: taken at its word"
+        );
+    }
+
+    /// A folder install is asked about with no builds, though its manifest may
+    /// name the registry's: it offers what its own build runs on here.
+    #[test]
+    fn a_folder_install_offers_only_its_own_build() {
+        let folder = strings(&["vulkan"]);
+        assert_eq!(
+            backend_frameworks(&nvidia_host(), &three_builds(), &folder),
+            strings(&["cuda", "vulkan", "cpu"]),
+            "with the builds, what the registry offers"
+        );
+        assert_eq!(backend_frameworks(&nvidia_host(), &[], &folder), folder);
+        assert_eq!(
+            backend_frameworks(&bare_host(), &[], &folder),
+            Vec::<String>::new(),
+            "the machine has nothing the build runs on"
         );
     }
 

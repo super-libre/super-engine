@@ -216,7 +216,7 @@ fn the_listing_carries_what_a_backend_supports() {
         reason: None,
         needs_client_update: false,
     };
-    let listed = map_entry(&entry, compatibility, None);
+    let listed = map_entry(&entry, compatibility, None, false);
     assert_eq!(listed.supports, ["cpu", "post_processes"]);
 }
 
@@ -316,6 +316,71 @@ async fn the_listing_reports_updates_and_hides_what_this_host_cannot_run() {
         "wasm backend missing wasm asset"
     );
     assert_eq!(broken["update_available"], false);
+}
+
+/// A backend installed from a folder is the user's own build, so a newer
+/// release is no update to it. Installing the release on purpose still works.
+#[tokio::test]
+async fn a_backend_from_a_folder_is_not_updated_but_can_be_replaced() {
+    let mut server = mockito::Server::new_async().await;
+    let index = Index {
+        schema_version: 1,
+        generated_at: "2026-09-24T00:00:00Z".to_owned(),
+        min_client: "0.1.0".to_owned(),
+        backends: vec![wasm_entry("github.com/x/thing", "0.2.0", true)],
+    };
+    server
+        .mock("GET", "/index.json")
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::to_string(&index).unwrap())
+        .create_async()
+        .await;
+
+    let root = tempfile::tempdir().unwrap();
+    let host = TestHost::new(root.path());
+    let installed = DiscoveredBackend {
+        dir: root.path().join("app.example.thing"),
+        ..discovered("", "github.com/x/thing", "0.1.0")
+    };
+    std::fs::create_dir_all(&installed.dir).unwrap();
+    crate::registry::installed::write(
+        &installed.dir,
+        &SelectedAsset::default(),
+        Some(Path::new("/src/thing")),
+    )
+    .unwrap();
+    assert_eq!(
+        installed_accel_for_source(std::slice::from_ref(&installed), "github.com/x/thing"),
+        None,
+        "the record names no framework"
+    );
+    host.backends.write().await.push(installed);
+    let registry = registry_at(host, &format!("{}/index.json", server.url()), root.path());
+
+    let query = ListQuery {
+        include_incompatible: false,
+        kind: None,
+        online: None,
+        q: None,
+    };
+    let (_, v) = body_of(list(&registry, &query).await).await;
+    assert_eq!(v["backends"][0]["installed_version"], "0.1.0");
+    assert_eq!(v["backends"][0]["update_available"], false);
+
+    let body = UpdateBody {
+        source: "github.com/x/thing".to_owned(),
+    };
+    let (status, v) = body_of(update(&registry, Some(Json(body))).await).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error_code"], "installed_from_folder");
+    assert_eq!(
+        v["message"],
+        "Thing was installed from the folder /src/thing. Install that folder again to update it, or install Thing from the registry to replace it."
+    );
+
+    let source = install_body(Some("github.com/x/thing"), None, None);
+    let (status, v) = body_of(install(&registry, source).await).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{v}");
 }
 
 #[tokio::test]

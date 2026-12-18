@@ -70,6 +70,8 @@ fn build_name(asset: &SelectedAsset) -> String {
 ///
 /// An empty pin never matches: without it two releases cannot be told apart
 /// (a custom repository pins nothing), and a download is the safe answer.
+/// Nor does a local import: its manifest and its `build.json` can be the
+/// release's, and the build is still the user's own.
 async fn holds(dir: &Path, manifest_sha256: &str, asset: &SelectedAsset) -> bool {
     if manifest_sha256.is_empty() {
         return false;
@@ -77,7 +79,7 @@ async fn holds(dir: &Path, manifest_sha256: &str, asset: &SelectedAsset) -> bool
     let Some(record) = installed::read(dir) else {
         return false;
     };
-    if record.selected != *asset {
+    if record.local_path.is_some() || record.selected != *asset {
         return false;
     }
     let Ok(manifest) = fs::read(dir.join("backend.toml")).await else {
@@ -123,8 +125,8 @@ pub async fn on_disk(
 /// Where the build installed at `installed_dir` is kept when an install of
 /// the build `incoming` names, with the manifest `incoming_manifest`, replaces
 /// it. `None` when it is not worth keeping: another release's build, which
-/// [`prune`] would drop anyway, the same build installed again, or a
-/// directory with no record of what it is (a local import).
+/// [`prune`] would drop anyway, the same build installed again, a local
+/// import, or a directory with no record of what it is.
 pub async fn keep_destination(
     backends_dir: &Path,
     dir_name: &str,
@@ -133,7 +135,7 @@ pub async fn keep_destination(
     incoming: &SelectedAsset,
 ) -> Option<PathBuf> {
     let record = installed::read(installed_dir)?;
-    if record.selected == *incoming {
+    if record.local_path.is_some() || record.selected == *incoming {
         return None;
     }
     let manifest = fs::read(installed_dir.join("backend.toml")).await.ok()?;
@@ -205,7 +207,7 @@ mod tests {
     fn build_dir(dir: &Path, manifest: &[u8], asset: &SelectedAsset) {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("backend.toml"), manifest).unwrap();
-        installed::write(dir, asset).unwrap();
+        installed::write(dir, asset, None).unwrap();
     }
 
     #[test]
@@ -299,7 +301,24 @@ mod tests {
         assert_eq!(
             keep_destination(root.path(), "app.x", &installed, MANIFEST, &vulkan).await,
             None,
-            "a local import says nothing of what it is"
+            "nothing says what it is"
+        );
+    }
+
+    /// A folder's Vulkan build, with the release's own manifest, is still not
+    /// the release's Vulkan build.
+    #[tokio::test]
+    async fn a_folder_build_is_not_the_catalogs_build() {
+        let root = tempfile::tempdir().unwrap();
+        let installed = root.path().join("app.x");
+        let (cuda, vulkan) = (asset(&["cuda"], Some(13)), asset(&["vulkan"], None));
+        build_dir(&installed, MANIFEST, &vulkan);
+        installed::write(&installed, &vulkan, Some(Path::new("/src/thing"))).unwrap();
+
+        assert!(!on_disk(root.path(), "app.x", &sha(MANIFEST), &vulkan).await);
+        assert_eq!(
+            keep_destination(root.path(), "app.x", &installed, MANIFEST, &cuda).await,
+            None
         );
     }
 

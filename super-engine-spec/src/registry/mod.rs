@@ -90,7 +90,9 @@ pub struct RegistryBackend<Model> {
     /// present the versions still has both.
     ///
     /// `false` when nothing is installed, when the installed version is at or
-    /// ahead of the index's, or when either version does not parse.
+    /// ahead of the index's, when either version does not parse, or when the
+    /// backend was installed from a folder: an update would replace the
+    /// user's own build.
     #[serde(default)]
     pub update_available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,7 +127,7 @@ pub struct Compatibility {
 }
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelectedAsset {
     pub target: String,
     /// Acceleration backends the selected build carries. A single entry is
