@@ -635,6 +635,43 @@ mod tests {
         assert_eq!(exe_of(-1), None);
     }
 
+    /// The path the kernel reports for a backend is not always the one it was
+    /// started by: a script runs as its interpreter, and a symlink on the way
+    /// is resolved. Its process is named all the same, until it exits.
+    #[tokio::test]
+    async fn a_backends_process_is_named_whatever_path_it_runs_as() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = dir.path();
+        let binary = dir.join("backend");
+        std::fs::write(&binary, "#!/bin/sh\nsleep 60\n").expect("write the backend");
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+            .expect("make it executable");
+        let mut backend = super::spawn_sandboxed(&crate::subprocess::Sandbox {
+            product: &super_engine_protocol::test_product::TEST,
+            instance: "pid-test",
+            binary: &binary,
+            backend_dir: dir,
+            socket_dir: dir,
+            cache_dir: dir,
+            socket: &dir.join("pid-test.sock"),
+            devices: &[],
+        })
+        .await
+        .expect("the backend starts");
+
+        // `None` until `sandbox-exec` has become the backend.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while backend.pid().is_none() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(backend.pid(), u32::try_from(backend.pgid).ok());
+
+        backend.stop().await;
+        assert_eq!(backend.pid(), None, "it has exited");
+    }
+
     /// A pid file whose pid has been recycled onto another program must not
     /// get that program killed. Written with *this* test process's pid and a
     /// binary path that is deliberately not ours: the sweep must notice the
