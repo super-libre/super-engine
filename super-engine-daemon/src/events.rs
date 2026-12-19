@@ -565,10 +565,7 @@ pub fn stream<S: EventSource>(
     // even though the client believes the subscription is live.
     let topic_names: Vec<&'static str> = requested.iter().map(|t| t.as_str()).collect();
     let cancel = tokio_util::sync::CancellationToken::new();
-    for topic in &requested {
-        let rx = source.subscribe(*topic);
-        spawn_topic_forwarder(rx, sse_tx.clone(), cancel.clone());
-    }
+    let receivers: Vec<S::Receiver> = requested.iter().map(|t| source.subscribe(*t)).collect();
 
     // Now that the receivers exist, ack the client. The channel is fresh so
     // this frame always has room.
@@ -581,6 +578,12 @@ pub fn stream<S: EventSource>(
         })
         .to_string(),
     );
+
+    // After the ack: a receiver can have an event ready as it is made, and
+    // the ack is the first frame.
+    for rx in receivers {
+        spawn_topic_forwarder(rx, sse_tx.clone(), cancel.clone());
+    }
 
     spawn_events_keepalive_and_exe_watch(
         sse_tx.clone(),
@@ -651,6 +654,9 @@ fn spawn_topic_forwarder<R: TopicReceiver>(
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break,
+                // The client left: its receiver goes now, since a product may
+                // work only while someone subscribes.
+                () = tx.closed() => break,
                 res = rx.recv_json_str() => {
                     match res {
                         Ok((name, payload)) => {
@@ -954,7 +960,7 @@ mod tests {
 /// [`super::stream`]: what it refuses, and what a stream opens with.
 #[cfg(test)]
 mod stream_tests {
-    use super::{STATE_BUF_CAPACITY, stream};
+    use super::{EventSource, STATE_BUF_CAPACITY, TopicReceiver, broadcast, stream};
     use crate::auth::AuthContext;
     use crate::auth::identity::PeerIdentity;
     use crate::auth::tokens::{TokenMeta, TokenStore};
@@ -1059,5 +1065,97 @@ mod stream_tests {
             String::from_utf8_lossy(&next),
             "event: chime\ndata: {\"loud\":false}\n\n"
         );
+    }
+
+    /// A source whose every receiver has an event ready at once, counting the
+    /// receivers still alive.
+    #[derive(Default)]
+    struct ReadySource {
+        alive: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct ReadyReceiver {
+        ready: bool,
+        alive: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for ReadyReceiver {
+        fn drop(&mut self) {
+            self.alive.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl TopicReceiver for ReadyReceiver {
+        async fn recv_json_str(
+            &mut self,
+        ) -> Result<(&'static str, String), broadcast::error::RecvError> {
+            if std::mem::take(&mut self.ready) {
+                return Ok(("chime", "{}".to_string()));
+            }
+            std::future::pending().await
+        }
+    }
+
+    impl EventSource for ReadySource {
+        type Topic = Topic;
+        type Receiver = ReadyReceiver;
+        fn subscribe(&self, topic: Topic) -> ReadyReceiver {
+            // Time enough for another thread to forward what the receiver
+            // before this one has ready.
+            if topic == Topic::DownloadProgress {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            self.alive.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ReadyReceiver {
+                ready: true,
+                alive: std::sync::Arc::clone(&self.alive),
+            }
+        }
+    }
+
+    /// A receiver may have its topic's current value ready as it is made. The
+    /// acknowledgement still comes first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_acknowledgement_comes_before_a_value_already_there() {
+        let tokens = TokenStore::default();
+        let response = stream(
+            &ReadySource::default(),
+            Some("chime,download_progress"),
+            Some(ctx(&["chime_events", "daemon_status"])),
+            None,
+            &tokens,
+        );
+        let mut frames = response.into_body().into_data_stream();
+        let first = frames.next().await.expect("a frame").expect("readable");
+        let first = String::from_utf8_lossy(&first);
+        assert!(first.starts_with("event: subscribed\n"), "{first}");
+    }
+
+    /// A subscription ends when its client leaves, not at the next event or
+    /// keepalive: a product may work only while someone subscribes.
+    #[tokio::test]
+    async fn a_client_that_leaves_ends_its_subscription_at_once() {
+        let source = ReadySource::default();
+        let tokens = TokenStore::default();
+        let response = stream(
+            &source,
+            Some("chime"),
+            Some(ctx(&["chime_events"])),
+            None,
+            &tokens,
+        );
+        let mut frames = response.into_body().into_data_stream();
+        // The acknowledgement and the one event, so nothing is left to send.
+        let _ = frames.next().await;
+        let _ = frames.next().await;
+        drop(frames);
+        let ended = async {
+            while source.alive.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), ended)
+            .await
+            .expect("the subscription ends well before the 30 s keepalive");
     }
 }

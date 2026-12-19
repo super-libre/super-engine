@@ -346,6 +346,7 @@ impl Spawn for Fake {
             *self.0.running.lock() = Some(server);
             let supervisor: Box<dyn Supervise> = Box::new(FakeSupervisor {
                 label: sandbox.instance.to_string(),
+                pid: u32::try_from(self.starts()).unwrap_or(u32::MAX),
                 fake: self.clone(),
                 socket: sandbox.socket.to_path_buf(),
             });
@@ -357,6 +358,8 @@ impl Spawn for Fake {
 /// The handle to one start of a [`Fake`].
 struct FakeSupervisor {
     label: String,
+    /// Which start this is, standing in for its process.
+    pid: u32,
     fake: Fake,
     socket: PathBuf,
 }
@@ -372,6 +375,10 @@ impl Supervise for FakeSupervisor {
 
     fn stop(&mut self) -> BoxFuture<'_, ()> {
         Box::pin(self.fake.kill(&self.socket))
+    }
+
+    fn pid(&self) -> Option<u32> {
+        Some(self.pid)
     }
 
     /// The stand-in serves from this process.
@@ -563,6 +570,7 @@ async fn a_backend_that_died_after_its_start_is_started_again_for_its_load() {
         .await
         .expect("the backend starts");
 
+    assert_eq!(backend.pid(), Some(1));
     fake.kill(&backend.instance.socket).await;
     backend
         .load(None)
@@ -570,6 +578,7 @@ async fn a_backend_that_died_after_its_start_is_started_again_for_its_load() {
         .expect("the load starts the backend again and loads");
 
     assert_eq!(fake.starts(), 2, "the dead backend is started once more");
+    assert_eq!(backend.pid(), Some(2), "its process is the new one");
     assert_eq!(
         fake.posts(),
         [Post {

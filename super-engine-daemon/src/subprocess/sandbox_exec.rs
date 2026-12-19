@@ -162,6 +162,20 @@ impl Sandboxed {
         &self.label
     }
 
+    /// The backend's process, while it runs. The daemon starts
+    /// `sandbox-exec`, which becomes the backend, so the pid counts once it
+    /// runs anything else. Not compared with the backend's binary: the kernel
+    /// reports a script's interpreter, and a path with its symlinks resolved.
+    /// The unreaped child held here keeps its id from being handed out again.
+    pub(super) fn pid(&self) -> Option<u32> {
+        self.child.as_ref()?;
+        let exe = exe_of(self.pgid)?;
+        if exe == Path::new(SANDBOX_EXEC) {
+            return None;
+        }
+        u32::try_from(self.pgid).ok()
+    }
+
     /// Recent backend output, for a diagnostic.
     pub(super) fn logs(&self) -> String {
         let Ok(contents) = std::fs::read_to_string(&self.log_path) else {
@@ -619,6 +633,43 @@ mod tests {
         // A pid that cannot exist has no executable, rather than some
         // fallback that the sweep would then act on.
         assert_eq!(exe_of(-1), None);
+    }
+
+    /// The path the kernel reports for a backend is not always the one it was
+    /// started by: a script runs as its interpreter, and a symlink on the way
+    /// is resolved. Its process is named all the same, until it exits.
+    #[tokio::test]
+    async fn a_backends_process_is_named_whatever_path_it_runs_as() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = dir.path();
+        let binary = dir.join("backend");
+        std::fs::write(&binary, "#!/bin/sh\nsleep 60\n").expect("write the backend");
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+            .expect("make it executable");
+        let mut backend = super::spawn_sandboxed(&crate::subprocess::Sandbox {
+            product: &super_engine_protocol::test_product::TEST,
+            instance: "pid-test",
+            binary: &binary,
+            backend_dir: dir,
+            socket_dir: dir,
+            cache_dir: dir,
+            socket: &dir.join("pid-test.sock"),
+            devices: &[],
+        })
+        .await
+        .expect("the backend starts");
+
+        // `None` until `sandbox-exec` has become the backend.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while backend.pid().is_none() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(backend.pid(), u32::try_from(backend.pgid).ok());
+
+        backend.stop().await;
+        assert_eq!(backend.pid(), None, "it has exited");
     }
 
     /// A pid file whose pid has been recycled onto another program must not
