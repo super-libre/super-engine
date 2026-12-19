@@ -164,8 +164,8 @@ fn owner() -> Result<String> {
 ///
 /// The Linux half of the two-platform supervisor handle; see
 /// `sandbox_exec::Sandboxed` for the macOS half and for why the two are
-/// shaped differently. systemd owns the process, so all this holds is the
-/// unit's name — everything is done by asking systemd about that name.
+/// shaped differently. systemd owns the process, so the unit is stopped and
+/// its log read by asking systemd about its name.
 pub(super) struct Unit {
     name: String,
     /// The backend's process and when it started, as [`verify_confined`] saw
