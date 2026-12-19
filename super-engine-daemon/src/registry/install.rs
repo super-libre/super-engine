@@ -17,7 +17,7 @@ use tokio::fs;
 
 use crate::download_stream::{StreamError, stream_body_to_writer};
 use crate::registry::compat::{self, Selection};
-use crate::registry::kept;
+use crate::registry::{installed, kept};
 use super_engine_spec::verify::{
     MAX_MANIFEST_BYTES, sha256_matches, tar_budget_step, tar_entry_unsafe_reason, unpack_cap,
 };
@@ -151,7 +151,7 @@ where
 
     // Record which variant this is. `backend.toml` lists them all, so without
     // this the daemon cannot tell a CUDA install from a CPU one after the fact.
-    crate::registry::installed::write(&staging, &selected)
+    installed::write(&staging, &selected, None)
         .map_err(|e| PipelineError::Io(e).as_typed(P::Installing))?;
 
     (p.on_progress)(P::Installing, None);
@@ -384,13 +384,15 @@ where
     let dst = staging.clone();
     let kind = entry.kind.clone();
     let entrypoint = entry.entrypoint.clone();
-    tokio::task::spawn_blocking(move || copy_staged_backend(&src, &dst, &kind, &entrypoint))
-        .await
-        .map_err(|e| {
-            PipelineError::Io(std::io::Error::other(format!("copy join: {e}")))
-                .as_typed(P::Installing)
-        })?
-        .map_err(|e| PipelineError::Io(e).as_typed(P::Installing))?;
+    tokio::task::spawn_blocking(move || {
+        copy_staged_backend(&src, &dst, &kind, &entrypoint)?;
+        record_local_import(&src, &dst, &kind)
+    })
+    .await
+    .map_err(|e| {
+        PipelineError::Io(std::io::Error::other(format!("copy join: {e}"))).as_typed(P::Installing)
+    })?
+    .map_err(|e| PipelineError::Io(e).as_typed(P::Installing))?;
 
     (p.on_progress)(P::Installing, None);
     let final_path = p
@@ -481,6 +483,26 @@ fn copy_staged_backend(
         std::fs::copy(&from, &to)?;
     }
     Ok(())
+}
+
+/// Record the local import copied from `src` into `dst`: the folder it came
+/// from, and the build in it, when its `build.json` says which one it is.
+/// That wins over an `installed.json` the folder carried, left there by an
+/// earlier install, whose own folder is never this install's.
+///
+/// The build is read from the copy, so the record describes what was
+/// installed even if the folder changed since it was checked. A `wasm`
+/// backend has one build, and its `build.json` is not copied.
+fn record_local_import(src: &Path, dst: &Path, kind: &str) -> std::io::Result<()> {
+    let build = if kind == "subprocess" {
+        installed::read_build(dst)?
+    } else {
+        None
+    };
+    let selected = build
+        .or_else(|| installed::read(dst).map(|record| record.selected))
+        .unwrap_or_default();
+    installed::write(dst, &selected, Some(src))
 }
 
 /// Marker file of the [Cache Directory Tagging Specification][spec], which
@@ -1403,6 +1425,157 @@ supported_devices = ["cpu"]
         );
     }
 
+    /// `build.json` is what the build says about itself, so it wins over a
+    /// record left in the folder by an earlier install. With no `build.json`
+    /// that record is carried forward.
+    #[test]
+    fn subprocess_import_records_what_build_json_says() {
+        let src = staged_checkout();
+        let dst = tempfile::tempdir().unwrap();
+        let out = dst.path().join("out");
+        let import = || {
+            copy_staged_backend(src.path(), &out, "subprocess", "y.wasm").unwrap();
+            record_local_import(src.path(), &out, "subprocess").unwrap();
+            installed::read(&out).unwrap().selected
+        };
+        assert!(import().accel.is_empty(), "nothing says what the build is");
+
+        std::fs::write(
+            src.path().join(crate::registry::installed::RECORD_FILE),
+            br#"{"selected":{"target":"x86_64-unknown-linux-gnu","accel":"vulkan"}}"#,
+        )
+        .unwrap();
+        assert_eq!(import().accel, ["vulkan"]);
+
+        std::fs::write(
+            src.path().join("build.json"),
+            br#"{ "target": "x86_64-unknown-linux-gnu", "accel": "cuda", "cuda_major": 13 }"#,
+        )
+        .unwrap();
+        let selected = import();
+        assert_eq!(selected.target, "x86_64-unknown-linux-gnu");
+        assert_eq!(selected.accel, ["cuda"]);
+        assert_eq!(selected.cuda_major, Some(13));
+    }
+
+    /// The file can change between the check and the copy, so the copy is held
+    /// to the same rules.
+    #[test]
+    fn subprocess_import_rejects_an_unusable_build_json() {
+        let src = staged_checkout();
+        std::fs::write(
+            src.path().join("build.json"),
+            br#"{ "target": "t", "accel": "opencl" }"#,
+        )
+        .unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let out = dst.path().join("out");
+        copy_staged_backend(src.path(), &out, "subprocess", "y.wasm").unwrap();
+        let err = record_local_import(src.path(), &out, "subprocess").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn wasm_import_ignores_build_json() {
+        let src = staged_checkout();
+        std::fs::write(
+            src.path().join("build.json"),
+            br#"{ "target": "t", "accel": "cuda" }"#,
+        )
+        .unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let out = dst.path().join("out");
+        copy_staged_backend(src.path(), &out, "wasm", "y.wasm").unwrap();
+        record_local_import(src.path(), &out, "wasm").unwrap();
+
+        assert!(!out.join("build.json").exists());
+        assert!(installed::read(&out).unwrap().selected.accel.is_empty());
+    }
+
+    /// A folder installed over an earlier install leaves nothing of the old
+    /// record, and a saved choice the new build cannot run is not used.
+    #[tokio::test]
+    async fn run_local_replaces_the_record_of_the_build_it_replaces() {
+        let root = tempfile::tempdir().unwrap();
+        let staged = root.path().join("staged");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(
+            staged.join("backend.toml"),
+            r#"
+[backend]
+source = "github.com/x/y"
+name = "Y"
+version = "1.0.0"
+kind = "subprocess"
+entrypoint = "y"
+contract = "v1"
+description = "Test backend."
+"#,
+        )
+        .unwrap();
+        let exe = super_engine_spec::manifest::entrypoint_file_name("y", cfg!(windows));
+        std::fs::write(staged.join(&*exe), b"#!/bin/sh\n").unwrap();
+
+        let backends_dir = root.path().join("backends");
+        let pipeline = Pipeline {
+            backends_dir: backends_dir.clone(),
+            cache_dir: root.path().join("cache"),
+            http: reqwest::Client::new(),
+            on_progress: Arc::new(|_, _| {}),
+        };
+        let offered = ["cuda".to_string(), "vulkan".to_string()];
+        // What a model set to "cuda" runs on once the folder is installed.
+        let install = async || {
+            let entry = crate::registry::local_dir::resolve::<TestProduct>(&staged).unwrap();
+            run_local::<TestProduct, _>(&pipeline, &entry, &staged)
+                .await
+                .unwrap();
+            let accel = installed::read(&backends_dir.join("y"))
+                .map(|record| record.selected.accel)
+                .unwrap_or_default();
+            crate::devices::effective_framework(Some("cuda"), &offered, &accel)
+        };
+
+        for framework in ["cuda", "vulkan"] {
+            std::fs::write(
+                staged.join("build.json"),
+                format!(r#"{{ "target": "x86_64-unknown-linux-gnu", "accel": "{framework}" }}"#),
+            )
+            .unwrap();
+            assert_eq!(install().await.as_deref(), Some(framework));
+        }
+
+        // With no record the backend is taken at its word again.
+        std::fs::remove_file(staged.join("build.json")).unwrap();
+        assert_eq!(install().await.as_deref(), Some("cuda"));
+    }
+
+    /// Every local import records its folder: whatever its kind, whether or not
+    /// it says what its build is, and over the folder in a record it carried.
+    #[test]
+    fn a_local_import_records_the_folder_it_came_from() {
+        for kind in ["subprocess", "wasm"] {
+            let src = staged_checkout();
+            let dst = tempfile::tempdir().unwrap();
+            let out = dst.path().join("out");
+            let import = || {
+                copy_staged_backend(src.path(), &out, kind, "y.wasm").unwrap();
+                record_local_import(src.path(), &out, kind).unwrap();
+                installed::read(&out).unwrap()
+            };
+            assert_eq!(import().local_path.as_deref(), Some(src.path()), "{kind}");
+
+            std::fs::write(
+                src.path().join(installed::RECORD_FILE),
+                br#"{"selected":{"target":"t","accel":"cpu"},"local_path":"/another/folder"}"#,
+            )
+            .unwrap();
+            let record = import();
+            assert_eq!(record.local_path.as_deref(), Some(src.path()), "{kind}");
+            assert_eq!(record.selected.accel, ["cpu"], "{kind}");
+        }
+    }
+
     /// A subprocess executable may need siblings no manifest field declares, so
     /// its tree is taken whole — except the history, which cannot be one.
     ///
@@ -1973,15 +2146,8 @@ supported_devices = ["cpu"]
         tar.into_inner().unwrap().finish().unwrap()
     }
 
-    /// Moving to another framework's build and back: the first build is kept
-    /// when the second replaces it, and installing it again moves it back
-    /// rather than downloading it. The models follow whichever build is in.
-    #[tokio::test]
-    async fn a_build_replaced_by_another_frameworks_is_kept_and_installed_again_from_disk() {
-        super_engine_forge::install_crypto_provider();
-        let root = tempfile::tempdir().unwrap();
-        let backends_dir = root.path().join("backends");
-        let manifest = r#"
+    /// The manifest of the release [`two_builds`] is.
+    const TWO_BUILDS: &str = r#"
 [backend]
 source = "github.com/x/y"
 id = "app.example.y"
@@ -2001,6 +2167,45 @@ files = [
     { url = "https://h/a.bin", destination = "models/m/a.bin" },
 ]
 "#;
+
+    /// A release with a CUDA and a Vulkan build, served under `url` as
+    /// `/cuda.tar.gz`, `/vulkan.tar.gz` and `/backend.toml`.
+    fn two_builds(url: &str, cuda: &[u8], vulkan: &[u8]) -> IndexBackend {
+        let asset = |accel: &str, cuda_major: Option<u32>, bytes: &[u8]| IndexSubprocessAsset {
+            target: "x86_64-unknown-linux-gnu".into(),
+            accel: vec![accel.into()],
+            cuda_major,
+            cuda_sm: None,
+            cudnn: false,
+            gfx: vec![],
+            vulkan_api: None,
+            url: Some(format!("{url}/{accel}.tar.gz")),
+            size: Some(bytes.len() as u64),
+            sha256: Some(sha_hex(bytes)),
+            parts: vec![],
+        };
+        let mut entry = minimal_entry();
+        entry.id = "y".into();
+        entry.backend_id = Some("app.example.y".into());
+        entry.entrypoint = "y".into();
+        entry.assets.subprocess =
+            vec![asset("cuda", Some(13), cuda), asset("vulkan", None, vulkan)];
+        entry.manifest = Some(IndexAsset {
+            url: format!("{url}/backend.toml"),
+            size: TWO_BUILDS.len() as u64,
+            sha256: sha_hex(TWO_BUILDS.as_bytes()),
+        });
+        entry
+    }
+
+    /// Moving to another framework's build and back: the first build is kept
+    /// when the second replaces it, and installing it again moves it back
+    /// rather than downloading it. The models follow whichever build is in.
+    #[tokio::test]
+    async fn a_build_replaced_by_another_frameworks_is_kept_and_installed_again_from_disk() {
+        super_engine_forge::install_crypto_provider();
+        let root = tempfile::tempdir().unwrap();
+        let backends_dir = root.path().join("backends");
         let (cuda, vulkan) = (build_tarball(b"cuda build"), build_tarball(b"vulkan build"));
         let mut server = mockito::Server::new_async().await;
         // Each build is downloaded once, and the manifest once per download.
@@ -2018,37 +2223,12 @@ files = [
             .await;
         let manifest_mock = server
             .mock("GET", "/backend.toml")
-            .with_body(manifest)
+            .with_body(TWO_BUILDS)
             .expect(2)
             .create_async()
             .await;
 
-        let asset = |accel: &str, cuda_major: Option<u32>, bytes: &[u8]| IndexSubprocessAsset {
-            target: "x86_64-unknown-linux-gnu".into(),
-            accel: vec![accel.into()],
-            cuda_major,
-            cuda_sm: None,
-            cudnn: false,
-            gfx: vec![],
-            vulkan_api: None,
-            url: Some(format!("{}/{accel}.tar.gz", server.url())),
-            size: Some(bytes.len() as u64),
-            sha256: Some(sha_hex(bytes)),
-            parts: vec![],
-        };
-        let mut entry = minimal_entry();
-        entry.id = "y".into();
-        entry.backend_id = Some("app.example.y".into());
-        entry.entrypoint = "y".into();
-        entry.assets.subprocess = vec![
-            asset("cuda", Some(13), &cuda),
-            asset("vulkan", None, &vulkan),
-        ];
-        entry.manifest = Some(IndexAsset {
-            url: format!("{}/backend.toml", server.url()),
-            size: manifest.len() as u64,
-            sha256: sha_hex(manifest.as_bytes()),
-        });
+        let entry = two_builds(&server.url(), &cuda, &vulkan);
         let pipeline = Pipeline {
             backends_dir: backends_dir.clone(),
             cache_dir: root.path().join("cache"),
@@ -2093,6 +2273,90 @@ files = [
         cuda_mock.assert_async().await;
         vulkan_mock.assert_async().await;
         manifest_mock.assert_async().await;
+    }
+
+    /// A folder holding the release's own manifest and a Vulkan build of the
+    /// user's own looks like the release's Vulkan build. Neither stands in for
+    /// the other, whichever is installed over which.
+    #[tokio::test]
+    async fn a_folder_build_and_a_release_build_never_stand_in_for_each_other() {
+        super_engine_forge::install_crypto_provider();
+        let root = tempfile::tempdir().unwrap();
+        let backends_dir = root.path().join("backends");
+        let (cuda, vulkan) = (build_tarball(b"cuda build"), build_tarball(b"vulkan build"));
+        let mut server = mockito::Server::new_async().await;
+        for (path, body) in [
+            ("/cuda.tar.gz", cuda.as_slice()),
+            ("/vulkan.tar.gz", vulkan.as_slice()),
+            ("/backend.toml", TWO_BUILDS.as_bytes()),
+        ] {
+            server
+                .mock("GET", path)
+                .with_body(body)
+                .create_async()
+                .await;
+        }
+        let entry = two_builds(&server.url(), &cuda, &vulkan);
+
+        let folder = root.path().join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("backend.toml"), TWO_BUILDS).unwrap();
+        std::fs::write(folder.join("y"), b"folder build").unwrap();
+        std::fs::write(
+            folder.join("build.json"),
+            r#"{ "target": "x86_64-unknown-linux-gnu", "accel": "vulkan" }"#,
+        )
+        .unwrap();
+
+        let pipeline = Pipeline {
+            backends_dir: backends_dir.clone(),
+            cache_dir: root.path().join("cache"),
+            http: reqwest::Client::new(),
+            on_progress: Arc::new(|_, _| {}),
+        };
+        let release = async |index| {
+            run::<TestProduct, _>(&pipeline, &entry, &Selection::Subprocess { index })
+                .await
+                .expect("installs");
+        };
+        let from_folder = async || {
+            run_local::<TestProduct, _>(&pipeline, &entry, &folder)
+                .await
+                .expect("installs");
+        };
+        let dir = backends_dir.join("app.example.y");
+        let kept = backends_dir.join(".builds/app.example.y");
+        let build = || std::fs::read(dir.join("y")).unwrap();
+        let recorded = || installed::read(&dir).unwrap().local_path;
+
+        from_folder().await;
+        assert_eq!(recorded(), Some(folder.clone()));
+
+        // A release build over the folder's.
+        release(0).await;
+        assert_eq!(build(), b"cuda build");
+        assert_eq!(recorded(), None, "no longer the folder's");
+        assert!(!kept.exists(), "the folder's build is not kept");
+
+        // The same framework's build over the folder's.
+        from_folder().await;
+        release(1).await;
+        assert_eq!(build(), b"vulkan build");
+        assert!(!kept.exists());
+
+        // The folder's build over a release's, with another one kept.
+        release(0).await;
+        from_folder().await;
+        assert_eq!(build(), b"folder build");
+        assert_eq!(recorded(), Some(folder.clone()));
+        assert_eq!(
+            std::fs::read(kept.join("vulkan/y")).unwrap(),
+            b"vulkan build"
+        );
+        release(1).await;
+        assert_eq!(build(), b"vulkan build", "the one kept, not the folder's");
+        assert_eq!(recorded(), None);
+        assert!(!kept.exists());
     }
 
     #[tokio::test]
