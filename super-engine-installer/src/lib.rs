@@ -422,9 +422,9 @@ async fn resolve_add_on(
         Ok(Some(target))
     } else {
         log::info!(
-            "{what} {} is installed, as new as {} or newer; keeping it",
+            "{what} {} is installed. The latest release is {}, so there is nothing to update.",
             installed.as_deref().unwrap_or("?"),
-            target.release.tag
+            target.release.tag.trim_start_matches('v')
         );
         Ok(None)
     }
