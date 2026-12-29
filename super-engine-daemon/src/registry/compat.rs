@@ -19,7 +19,7 @@ use super_engine_spec::arch::{GfxSpec, VulkanApi};
 use super_engine_spec::index::{IndexBackend, IndexSubprocessAsset};
 use super_engine_spec::manifest::{Accel, FileSpec, ModelEntry, SubprocessAsset};
 use super_engine_spec::product::Product;
-use super_engine_spec::registry::SelectedAsset;
+use super_engine_spec::registry::{IncompatibleCause, SelectedAsset};
 
 use crate::registry::Daemon;
 use crate::registry::host::Host;
@@ -32,6 +32,10 @@ pub enum Selection {
     },
     Incompatible {
         reason: String,
+        /// Which of the usual causes it is, for a client to say in its own
+        /// words. `None` when it is none of them, and `reason` is all there
+        /// is.
+        cause: Option<IncompatibleCause>,
     },
     /// This build does not know the entry's contract generation. Distinct
     /// from [`Incompatible`](Self::Incompatible) because the remedy is
@@ -50,7 +54,17 @@ impl Selection {
     pub fn reason(&self) -> Option<&str> {
         match self {
             Self::Wasm | Self::Subprocess { .. } => None,
-            Self::Incompatible { reason } | Self::NeedsClientUpdate { reason } => Some(reason),
+            Self::Incompatible { reason, .. } | Self::NeedsClientUpdate { reason } => Some(reason),
+        }
+    }
+
+    /// Which of the usual causes makes this entry incompatible, or `None` when
+    /// it is not, or none of them is the cause.
+    #[must_use]
+    pub fn cause(&self) -> Option<IncompatibleCause> {
+        match self {
+            Self::Incompatible { cause, .. } => *cause,
+            Self::Wasm | Self::Subprocess { .. } | Self::NeedsClientUpdate { .. } => None,
         }
     }
 
@@ -169,12 +183,14 @@ pub fn select<P: Product>(
         } else {
             Selection::Incompatible {
                 reason: "wasm backend missing wasm asset".into(),
+                cause: None,
             }
         };
     }
     if entry.kind != "subprocess" {
         return Selection::Incompatible {
             reason: format!("unknown kind `{}`", entry.kind),
+            cause: None,
         };
     }
     // Filter by target triple.
@@ -188,6 +204,7 @@ pub fn select<P: Product>(
     if by_target.is_empty() {
         return Selection::Incompatible {
             reason: format!("no asset for target `{}`", host.target_triple),
+            cause: missing_build(&host.target_triple, &entry.assets.subprocess),
         };
     }
 
@@ -212,8 +229,51 @@ pub fn select<P: Product>(
     if let Some((_, idx)) = best {
         return Selection::Subprocess { index: idx };
     }
+    // A build declaring the CPU runs on every host, so none here does, and
+    // every framework this daemon knows but the CPU is a GPU's. One it has no
+    // word for may not be.
+    let needs_gpu = by_target
+        .iter()
+        .flat_map(|(_, a)| &a.accel)
+        .any(|accel| parse_accel(accel).is_some());
     Selection::Incompatible {
         reason: incompatible_reason(host, &by_target),
+        cause: needs_gpu.then_some(IncompatibleCause::NoSupportedGpu),
+    }
+}
+
+/// The processor and the operating system of a Rust target triple:
+/// `x86_64-pc-windows-msvc` is `x86_64` and `windows`. `None` when it names
+/// no operating system.
+fn processor_and_system(target: &str) -> Option<(&str, &str)> {
+    let mut parts = target.split('-');
+    Some((parts.next()?, parts.nth(1)?))
+}
+
+/// Which half of `target` none of `builds` is for: the operating system, or
+/// the processor on it. `None` when it is neither, as for a build that differs
+/// in its ABI alone, and when there is no build, or one whose target can't be
+/// read: a client would turn a guess into something false.
+fn missing_build(target: &str, builds: &[IndexSubprocessAsset]) -> Option<IncompatibleCause> {
+    let (processor, system) = processor_and_system(target)?;
+    let builds: Vec<(&str, &str)> = builds
+        .iter()
+        .map(|build| processor_and_system(&build.target))
+        .collect::<Option<_>>()?;
+    if builds.is_empty() {
+        return None;
+    }
+    let mut processors = builds
+        .iter()
+        .filter(|(_, s)| *s == system)
+        .map(|(p, _)| *p)
+        .peekable();
+    if processors.peek().is_none() {
+        Some(IncompatibleCause::NoBuildForSystem)
+    } else if processors.all(|p| p != processor) {
+        Some(IncompatibleCause::NoBuildForProcessor)
+    } else {
+        None
     }
 }
 
@@ -244,6 +304,8 @@ pub fn select_accel<P: Product>(
             // build.
             Selection::Incompatible {
                 reason: format!("no {accel} build of {} runs on this machine", entry.name),
+                // About one framework, not about the backend.
+                cause: None,
             }
         }
         other => other,
@@ -1368,7 +1430,7 @@ mod tests {
         let (host, e) = nvidia_with_vulkan();
         let sel = super::select_accel::<TestProduct>(&DAEMON, &host, &e, Accel::Rocm);
         assert!(
-            matches!(sel, Selection::Incompatible { ref reason } if reason.contains("rocm")),
+            matches!(sel, Selection::Incompatible { ref reason, .. } if reason.contains("rocm")),
             "{sel:?}"
         );
     }
@@ -1466,7 +1528,7 @@ mod tests {
                 false,
             )],
         );
-        let Selection::Incompatible { reason } = select(&host_cuda(86, 12, false), &e) else {
+        let Selection::Incompatible { reason, .. } = select(&host_cuda(86, 12, false), &e) else {
             panic!("a cuda_major 13 build must not match a CUDA 12 host");
         };
         assert!(reason.contains("sm_86"), "{reason}");
@@ -1489,7 +1551,7 @@ mod tests {
             "subprocess",
             vec![sp_rocm("x86_64-unknown-linux-gnu", &["gfx1100"])],
         );
-        let Selection::Incompatible { reason } = select(&host_rocm(&[(10, 3, 0)]), &e) else {
+        let Selection::Incompatible { reason, .. } = select(&host_rocm(&[(10, 3, 0)]), &e) else {
             panic!("a gfx1100 build must not match a gfx1030 host");
         };
         assert!(reason.contains("gfx1030"), "{reason}");
@@ -1505,6 +1567,122 @@ mod tests {
         );
         let sel = select(&host_cuda(86, 12, false), &e);
         assert!(matches!(sel, Selection::Incompatible { .. }));
+    }
+
+    /// `host_cpu` as another machine: a computer with no GPU at `target`.
+    fn host_at(target: &str) -> Host {
+        Host {
+            target_triple: target.into(),
+            ..host_cpu()
+        }
+    }
+
+    /// Voxtral as published: GPU builds for `x86_64` Linux, and one for Apple
+    /// silicon.
+    fn gpu_only() -> IndexBackend {
+        let mut vulkan = sp("x86_64-unknown-linux-gnu", "vulkan", None, None, false);
+        vulkan.vulkan_api = Some("1.2".into());
+        entry(
+            "subprocess",
+            vec![
+                sp("aarch64-apple-darwin", "metal", None, None, false),
+                sp("x86_64-unknown-linux-gnu", "cuda", None, Some(12), false),
+                sp_rocm("x86_64-unknown-linux-gnu", &["gfx1100"]),
+                vulkan,
+            ],
+        )
+    }
+
+    /// Nothing for the operating system, whatever the processor. The reason
+    /// stays the technical detail it was.
+    #[test]
+    fn the_cause_is_the_system_when_no_build_is_for_it() {
+        let sel = select(&host_at("x86_64-pc-windows-msvc"), &gpu_only());
+        assert_eq!(sel.cause(), Some(IncompatibleCause::NoBuildForSystem));
+        assert_eq!(
+            sel.reason(),
+            Some("no asset for target `x86_64-pc-windows-msvc`")
+        );
+    }
+
+    /// An Intel Mac offered a build for Apple silicon has one for its system,
+    /// so "no version for macOS" would be false there.
+    #[test]
+    fn the_cause_is_the_processor_when_the_system_has_a_build_for_another() {
+        for target in ["x86_64-apple-darwin", "aarch64-unknown-linux-gnu"] {
+            let sel = select(&host_at(target), &gpu_only());
+            assert_eq!(
+                sel.cause(),
+                Some(IncompatibleCause::NoBuildForProcessor),
+                "{target}"
+            );
+            assert_eq!(
+                sel.reason(),
+                Some(format!("no asset for target `{target}`").as_str())
+            );
+        }
+    }
+
+    /// Builds for this computer that all need a GPU: with none here, and with
+    /// one none of them runs on.
+    #[test]
+    fn the_cause_is_the_gpu_when_no_build_runs_on_the_one_here() {
+        for host in [
+            host_cpu(),
+            // The card's driver is older than the CUDA the build links.
+            host_cuda(86, 11, false),
+            host_rocm(&[(9, 0, 6)]),
+        ] {
+            let sel = select(&host, &gpu_only());
+            assert_eq!(
+                sel.cause(),
+                Some(IncompatibleCause::NoSupportedGpu),
+                "{host:?}"
+            );
+            assert!(
+                sel.reason()
+                    .is_some_and(|r| r.starts_with("no compatible asset for host")),
+                "{sel:?}"
+            );
+        }
+    }
+
+    /// What none of the causes describes gives none, rather than the nearest
+    /// one: a client would say something false.
+    #[test]
+    fn anything_else_has_no_cause() {
+        let here = "x86_64-unknown-linux-gnu";
+        let other_abi = sp("x86_64-unknown-linux-musl", "cpu", None, None, false);
+        let unreadable = sp("another-machine", "cpu", None, None, false);
+        let unknown_accel = sp(here, "a_later_framework", None, None, false);
+        for (what, e) in [
+            ("a wasm backend with no asset", entry("wasm", vec![])),
+            ("a kind this build does not know", entry("later", vec![])),
+            ("no build at all", entry("subprocess", vec![])),
+            ("only the ABI differs", entry("subprocess", vec![other_abi])),
+            ("no target to read", entry("subprocess", vec![unreadable])),
+            (
+                "a framework this build does not know",
+                entry("subprocess", vec![unknown_accel]),
+            ),
+        ] {
+            let sel = select(&host_cpu(), &e);
+            assert!(sel.reason().is_some(), "{what} is incompatible");
+            assert_eq!(sel.cause(), None, "{what}");
+        }
+    }
+
+    /// An entry this machine can run, and one that only a newer daemon can
+    /// drive, have no cause: the second's remedy is an update.
+    #[test]
+    fn a_compatible_entry_and_an_older_daemon_have_no_cause() {
+        assert_eq!(select(&host_cuda(86, 12, false), &gpu_only()).cause(), None);
+
+        let mut e = gpu_only();
+        e.contract = "v99".into();
+        let sel = select(&host_at("x86_64-pc-windows-msvc"), &e);
+        assert!(sel.needs_client_update());
+        assert_eq!(sel.cause(), None);
     }
 
     /// Every generation this build knows selects normally; the gate is only
