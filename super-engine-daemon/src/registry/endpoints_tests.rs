@@ -7,6 +7,7 @@ use std::time::Duration;
 use super::*;
 use super_engine_protocol::test_product::TEST;
 use super_engine_spec::index::{Index, IndexAsset, IndexAssets};
+use super_engine_spec::registry::IncompatibleCause;
 use super_engine_spec::test_product::{IndexModel, TestProduct};
 use tokio::sync::RwLock;
 
@@ -215,6 +216,7 @@ fn the_listing_carries_what_a_backend_supports() {
         selected_asset: None,
         reason: None,
         needs_client_update: false,
+        cause: None,
     };
     let listed = map_entry(&entry, compatibility, None, false);
     assert_eq!(listed.supports, ["cpu", "post_processes"]);
@@ -316,6 +318,141 @@ async fn the_listing_reports_updates_and_hides_what_this_host_cannot_run() {
         "wasm backend missing wasm asset"
     );
     assert_eq!(broken["update_available"], false);
+}
+
+/// A subprocess entry for `source` with one CPU build, for `target`.
+fn native_entry(source: &str, target: &str) -> IndexBackend<IndexModel> {
+    let mut entry = wasm_entry(source, "0.1.0", false);
+    entry.kind = "subprocess".to_owned();
+    entry.assets.subprocess = vec![
+        serde_json::from_value(serde_json::json!({
+            "target": target, "accel": "cpu", "size": 1,
+            "url": format!("{UNREACHABLE}/thing.tar.gz"), "sha256": "0".repeat(64),
+        }))
+        .expect("a build"),
+    ];
+    entry
+}
+
+/// A target for this host's operating system, on a processor no daemon is
+/// built for.
+fn another_processor() -> String {
+    let here = host::detect().target_triple;
+    let (_, system) = here.split_once('-').expect("a target triple");
+    format!("riscv64-{system}")
+}
+
+/// What stops a backend here is on the wire as a cause a client can word
+/// itself, in the listing and in a preview alike, beside the reason. A
+/// backend that runs here has none, and neither has one blocked by something
+/// the causes don't cover.
+#[tokio::test]
+async fn the_listing_and_a_preview_say_what_stops_a_backend() {
+    let here = host::detect().target_triple;
+    let mut server = mockito::Server::new_async().await;
+    let index = Index {
+        schema_version: 1,
+        generated_at: "2026-09-24T00:00:00Z".to_owned(),
+        min_client: "0.1.0".to_owned(),
+        backends: vec![
+            native_entry("github.com/x/runs", &here),
+            native_entry("github.com/x/system", "x86_64-unknown-haiku"),
+            native_entry("github.com/x/processor", &another_processor()),
+            wasm_entry("github.com/x/broken", "1.0.0", false),
+        ],
+    };
+    server
+        .mock("GET", "/index.json")
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::to_string(&index).unwrap())
+        .create_async()
+        .await;
+    let root = tempfile::tempdir().unwrap();
+    let registry = registry_at(
+        TestHost::new(root.path()),
+        &format!("{}/index.json", server.url()),
+        root.path(),
+    );
+
+    let query = ListQuery {
+        include_incompatible: true,
+        kind: None,
+        online: None,
+        q: None,
+    };
+    let (_, listed) = body_of(list(&registry, &query).await).await;
+    for (source, cause) in [
+        ("github.com/x/runs", None),
+        ("github.com/x/system", Some("no_build_for_system")),
+        ("github.com/x/processor", Some("no_build_for_processor")),
+        ("github.com/x/broken", None),
+    ] {
+        let entry = listed["backends"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["source"] == source)
+            .expect("listed");
+        let body = install_body(Some(source), None, None);
+        let (_, preview) = body_of(preview(&registry, body).await).await;
+        for compatibility in [
+            &entry["compatibility"],
+            &preview["backend"]["compatibility"],
+        ] {
+            assert_eq!(
+                compatibility.get("cause").and_then(|c| c.as_str()),
+                cause,
+                "{source}: {compatibility}"
+            );
+            assert_eq!(
+                compatibility.get("reason").is_some(),
+                compatibility["compatible"] == false,
+                "{source}: {compatibility}"
+            );
+        }
+    }
+}
+
+/// A repository's release, resolved for "install by hand", says its cause as
+/// a catalog entry does: both go through one selection.
+#[tokio::test]
+async fn a_repository_says_what_stops_it() {
+    super_engine_forge::install_crypto_provider();
+    let mut server = mockito::Server::new_async().await;
+    let base = server.url();
+    server
+        .mock("GET", "/repos/x/thing/releases/latest")
+        .with_body(
+            serde_json::json!({
+                "tag_name": "v0.3.0", "draft": false, "prerelease": false,
+                "assets": [
+                    { "name": "backend.toml", "size": 1,
+                      "browser_download_url": format!("{base}/backend.toml") },
+                    { "name": "thing.tar.gz", "size": 1,
+                      "browser_download_url": format!("{base}/thing.tar.gz") },
+                ],
+            })
+            .to_string(),
+        )
+        .create_async()
+        .await;
+    server
+        .mock("GET", "/backend.toml")
+        .with_body(format!(
+            "{THING_MANIFEST}\n[[assets.subprocess]]\n\
+             target = \"x86_64-unknown-haiku\"\naccel = \"cpu\"\nfile = \"thing.tar.gz\"\n"
+        ))
+        .create_async()
+        .await;
+
+    let github = super_engine_forge::Github::new(base, None, "super-engine-daemon-tests");
+    let entry = custom_repo::resolve::<TestProduct>(&github, "https://github.com/x/thing")
+        .await
+        .expect("the release resolves");
+    let sel = compat::select::<TestProduct>(&daemon(), &host::detect(), &entry);
+    let told = compatibility(&entry, &sel);
+    assert!(!told.compatible);
+    assert_eq!(told.cause, Some(IncompatibleCause::NoBuildForSystem));
 }
 
 /// A backend installed from a folder is the user's own build, so a newer
@@ -590,12 +727,8 @@ async fn an_incompatible_build_is_refused_with_its_reason() {
     );
 }
 
-/// Stage `dir` as a backend an operator built themselves.
-fn stage_backend(dir: &Path) {
-    std::fs::create_dir_all(dir).unwrap();
-    std::fs::write(
-        dir.join("backend.toml"),
-        r#"
+/// The `backend.toml` of a subprocess backend, naming no build.
+const THING_MANIFEST: &str = r#"
 [backend]
 source = "github.com/x/thing"
 id = "app.example.thing"
@@ -605,9 +738,12 @@ kind = "subprocess"
 entrypoint = "thing"
 contract = "v1"
 description = "Test backend."
-"#,
-    )
-    .unwrap();
+"#;
+
+/// Stage `dir` as a backend an operator built themselves.
+fn stage_backend(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("backend.toml"), THING_MANIFEST).unwrap();
     // Named as the daemon looks for it: `thing.exe` on Windows.
     std::fs::write(
         crate::backends::entrypoint_path(dir, "thing"),

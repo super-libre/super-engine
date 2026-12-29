@@ -124,6 +124,34 @@ pub struct Compatibility {
     /// daemon that does not send the field, which lists as it always did.
     #[serde(default)]
     pub needs_client_update: bool,
+    /// Which of the usual causes makes `compatible` `false`, for a client to
+    /// say in its own words and the user's language. `reason` stays the
+    /// technical detail behind it.
+    ///
+    /// Absent when compatible, when `needs_client_update`, when the entry is
+    /// blocked by anything else, and from a daemon that predates the field: a
+    /// client then has only `reason`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<IncompatibleCause>,
+}
+
+/// Why this machine can run no build of a backend.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IncompatibleCause {
+    /// No build for this machine's operating system.
+    NoBuildForSystem,
+    /// Builds for this operating system, but none for this type of
+    /// processor.
+    NoBuildForProcessor,
+    /// Builds for this operating system and processor, but they need a GPU,
+    /// and none found here can run one of them.
+    NoSupportedGpu,
+
+    /// A cause this build does not recognize (forward compatibility).
+    #[serde(other)]
+    Unknown,
 }
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -313,6 +341,50 @@ mod tests {
         v["backend_id"] = serde_json::json!("com.example.backend");
         let with: RegistryBackend = serde_json::from_value(v).expect("parses with backend_id");
         assert_eq!(with.backend_id.as_deref(), Some("com.example.backend"));
+    }
+
+    fn blocked(cause: Option<&str>) -> super::Compatibility {
+        let mut v = serde_json::json!({ "compatible": false, "reason": "no asset" });
+        if let Some(cause) = cause {
+            v["cause"] = serde_json::json!(cause);
+        }
+        serde_json::from_value(v).expect("parses")
+    }
+
+    /// The names a client matches on, both ways.
+    #[test]
+    fn a_cause_goes_by_its_name_on_the_wire() {
+        use super::IncompatibleCause as Cause;
+        for (name, cause) in [
+            ("no_build_for_system", Cause::NoBuildForSystem),
+            ("no_build_for_processor", Cause::NoBuildForProcessor),
+            ("no_supported_gpu", Cause::NoSupportedGpu),
+        ] {
+            let read = blocked(Some(name));
+            assert_eq!(read.cause, Some(cause));
+            let written = serde_json::to_value(&read).expect("serializes");
+            assert_eq!(written["cause"], name);
+        }
+    }
+
+    /// A cause a later daemon adds must not cost an older client the whole
+    /// listing: it reads as one the client has no words for.
+    #[test]
+    fn an_unknown_cause_still_parses() {
+        assert_eq!(
+            blocked(Some("a_cause_from_a_later_daemon")).cause,
+            Some(super::IncompatibleCause::Unknown)
+        );
+    }
+
+    /// A daemon that predates the field gives no cause, and an entry with none
+    /// is written without the key.
+    #[test]
+    fn a_cause_is_optional_on_the_wire() {
+        let without = blocked(None);
+        assert_eq!(without.cause, None);
+        let written = serde_json::to_value(&without).expect("serializes");
+        assert!(written.get("cause").is_none(), "{written}");
     }
 
     fn selected(accel: &[&str]) -> super::SelectedAsset {

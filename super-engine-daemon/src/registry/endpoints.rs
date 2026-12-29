@@ -382,6 +382,7 @@ fn compatibility<M>(entry: &IndexBackend<M>, sel: &Selection) -> Compatibility {
         selected_asset: compat::to_selected_asset(entry, sel),
         reason: sel.reason().map(ToOwned::to_owned),
         needs_client_update: sel.needs_client_update(),
+        cause: sel.cause(),
     }
 }
 
@@ -758,6 +759,7 @@ pub async fn preview<H: RegistryHost>(
             selected_asset: Some(local_asset()),
             reason: None,
             needs_client_update: false,
+            cause: None,
         }
     } else {
         let sel = compat::select::<H::Product>(&registry.host.daemon(), &host::detect(), &entry);
